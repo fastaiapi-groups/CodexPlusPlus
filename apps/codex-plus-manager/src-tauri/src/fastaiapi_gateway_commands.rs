@@ -106,9 +106,29 @@ fn takeover_allowed(
         || !settings.relay_profiles.iter().any(|profile| profile.id == active)
 }
 
+const DEFAULT_TEXT_MODELS: [&str; 2] = ["gpt-6.1-sol", "gpt-5.6-sol"];
+
+/// 首次登录的默认文字选择：按默认模型的优先级找含它的分组（auto、default 排在前面），
+/// 都没有时用第一个分组的第一个文字模型。返回 (Key id, Key, 分组模型, 默认模型)。
+fn default_text_choice(
+    candidates: Vec<(i64, String, Vec<String>)>,
+) -> Option<(i64, String, Vec<String>, String)> {
+    let index = DEFAULT_TEXT_MODELS
+        .iter()
+        .find_map(|wanted| {
+            candidates
+                .iter()
+                .position(|(_, _, models)| models.iter().any(|model| model == wanted))
+        })
+        .unwrap_or(0);
+    let (key_id, key, models) = candidates.into_iter().nth(index)?;
+    let model = preferred_text_model(&models)?;
+    Some((key_id, key, models, model))
+}
+
 /// 默认文字模型：优先 `gpt-6.1-sol`，其次 `gpt-5.6-sol`，都没有就用列表里的第一个。
 fn preferred_text_model(models: &[String]) -> Option<String> {
-    ["gpt-6.1-sol", "gpt-5.6-sol"]
+    DEFAULT_TEXT_MODELS
         .into_iter()
         .find(|wanted| models.iter().any(|model| model == wanted))
         .map(str::to_owned)
@@ -228,8 +248,8 @@ async fn sync(platform: Platform) -> Result<Value, String> {
     let (mut synced, mut models_total, mut skipped) = (0usize, 0usize, Vec::new());
     let mut kept: Vec<String> = Vec::new();
     let mut order: Vec<String> = Vec::new();
-    // 第一个同步成功的分组：首次登录还没选过文字模型时，用它建立账户页的默认选择。
-    let mut first: Option<(i64, String, Vec<String>)> = None;
+    // 同步成功的分组：首次登录还没选过文字模型时，从中挑含默认模型的分组建立账户页的默认选择。
+    let mut candidates: Vec<(i64, String, Vec<String>)> = Vec::new();
     for (group, name) in groups {
         // 目录这次没取到（平台接口瞬时失败）不等于分组没有文字模型：保留上次同步的上游，不动它。
         // New API 的分组模型以 `model_ids` 为准，缺了它说明这次没列出来，价格表里的模型不完整。
@@ -267,8 +287,9 @@ async fn sync(platform: Platform) -> Result<Value, String> {
             skipped.push(format!("{name}：无法读取分组 Key"));
             continue;
         };
-        let secret = match panels::key_and_models(platform, id).await {
-            Ok((secret, _)) => secret,
+        // 只要 Key 明文：模型以分组目录为准，不再逐个分组请求 /v1/models。
+        let secret = match panels::key_secret(platform, id).await {
+            Ok(secret) => secret,
             Err(error) => {
                 skipped.push(format!("{name}：{error}"));
                 continue;
@@ -298,9 +319,7 @@ async fn sync(platform: Platform) -> Result<Value, String> {
             }
             None => apply::create_provider(&store, &input, &source, None).map_err(text)?.1,
         });
-        if first.is_none() {
-            first = Some((id, input.keys[0].clone(), models.clone()));
-        }
+        candidates.push((id, input.keys[0].clone(), models.clone()));
         synced += 1;
         models_total += models.len();
     }
@@ -331,8 +350,7 @@ async fn sync(platform: Platform) -> Result<Value, String> {
     // 首次登录：账户页还没有文字模型选择时，用第一个分组的 Key 和默认模型建一个，
     // 这样文本测试和「文字模型」卡片登录后就可用，不用先手动选一次。
     if !super::fastaiapi_commands::has_text_choice(platform)
-        && let Some((key_id, key, models)) = first
-        && let Some(model) = preferred_text_model(&models)
+        && let Some((key_id, key, models, model)) = default_text_choice(candidates)
     {
         super::fastaiapi_commands::remember_text_choice(platform, key_id, model, key, models)
             .await?;
@@ -382,13 +400,15 @@ fn connect(platform: Platform, preferred: &str) -> Result<(), String> {
         binding.model = preferred.to_owned();
     } else if binding.model.is_empty() || !route::model_is_routable(&gateway, &binding, &binding.model) {
         // 没有可沿用的选择：用默认文字模型，池里没有它时留空交给网关取第一个供应商的默认模型。
-        binding.model = ["gpt-6.1-sol", "gpt-5.6-sol"]
+        binding.model = DEFAULT_TEXT_MODELS
             .into_iter()
             .find(|model| route::model_is_routable(&gateway, &binding, model))
             .unwrap_or_default()
             .to_owned();
     }
     apply::enable_binding(&ctx, &ToolId::Codex, binding).map_err(text)?;
+    // Codex 当前连接已改为网关：让主界面重读配置，不再显示「当前 Codex 使用官方账号」。
+    crate::gateway_commands::notify_settings_changed();
     if crate::commands::sync_resident_helper().is_none() {
         return Err("已写入网关配置，但本地网关没能启动，请查看诊断日志".into());
     }
@@ -467,6 +487,26 @@ mod tests {
         let priced = json!({"models":[{"model":"glm-5.3-flash","kind":"text"},{"model":"gpt-image-2","kind":"image"}]});
         assert_eq!(group_text_models(&priced), ["glm-5.3-flash"]);
         assert!(group_text_models(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn default_text_choice_uses_the_group_that_has_the_default_model() {
+        let group = |id: i64, items: &[&str]| {
+            (id, format!("sk-{id}"), items.iter().map(|item| item.to_string()).collect::<Vec<_>>())
+        };
+        // 第一个分组没有 gpt-6.1-sol 时，不能拿它的第一个模型当默认。
+        let choice = default_text_choice(vec![
+            group(1, &["claude-opus-5", "gpt-5.6-sol"]),
+            group(2, &["glm-5.3"]),
+            group(3, &["gpt-6.1-sol", "gpt-6-sol"]),
+        ])
+        .unwrap();
+        assert_eq!((choice.0, choice.3.as_str()), (3, "gpt-6.1-sol"));
+        let fallback = default_text_choice(vec![group(1, &["glm-5.3"]), group(2, &["claude-opus-5", "gpt-5.6-sol"])]).unwrap();
+        assert_eq!((fallback.0, fallback.3.as_str()), (2, "gpt-5.6-sol"));
+        let other = default_text_choice(vec![group(1, &["glm-5.3"])]).unwrap();
+        assert_eq!((other.0, other.3.as_str()), (1, "glm-5.3"));
+        assert!(default_text_choice(Vec::new()).is_none());
     }
 
     #[test]

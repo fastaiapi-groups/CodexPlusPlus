@@ -825,6 +825,16 @@ pub async fn key_and_models(id: i64) -> Result<(String, Vec<String>), String> {
     Ok((key, ids))
 }
 
+/// 只读取 Key 明文，不拉模型列表。
+pub async fn key_only(id: i64) -> Result<String, String> {
+    let mut s = state().lock().await;
+    ensure_loaded(&mut s).await?;
+    if s.session.access_token.is_empty() {
+        return Err("请先登录 SubAPI".into());
+    }
+    key_secret(&mut s, id).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

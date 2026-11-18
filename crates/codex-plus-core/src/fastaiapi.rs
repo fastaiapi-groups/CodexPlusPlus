@@ -1337,6 +1337,14 @@ pub async fn key_and_models(key_id: i64) -> Result<(String, Vec<String>), String
     let ids = models_for_key(ORIGINS[s.route], &secret).await?;
     Ok((secret, ids))
 }
+/// 只读取 Key 明文，不拉模型列表（多分组同步只需要 Key，模型以分组目录为准）。
+pub async fn key_only(key_id: i64) -> Result<String, String> {
+    let mut s = state().lock().await;
+    if s.session.user_id <= 0 {
+        return Err("请先登录当前路线".into());
+    }
+    key_secret(&mut s, key_id).await
+}
 async fn models_for_key(origin: &str, secret: &str) -> Result<Vec<String>, String> {
     let raw = data(
         send(

@@ -281,6 +281,14 @@ pub async fn key_and_models(
         Platform::SubApi => crate::fastaiapi_subapi::key_and_models(key_id).await,
     }
 }
+/// 只读取 Key 明文（不请求 `/v1/models`）。
+pub async fn key_secret(platform: Platform, key_id: i64) -> Result<String, String> {
+    ensure_current(platform).await?;
+    match platform {
+        Platform::NewApi => crate::fastaiapi::key_only(key_id).await,
+        Platform::SubApi => crate::fastaiapi_subapi::key_only(key_id).await,
+    }
+}
 pub async fn configure_media(platform: Platform, key_id: i64) -> Result<Value, String> {
     let (key, _) = key_and_models(platform, key_id).await?;
     let result = crate::fastaiapi_media_env::store_for(platform, origin(platform).await, &key)?;

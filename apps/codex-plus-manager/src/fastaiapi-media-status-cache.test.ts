@@ -81,7 +81,7 @@ test('account page says when Codex text chat is on another connection', () => {
 
 test('auto key routing syncs each group key into the gateway and keeps Codex on it', () => {
   const gateway = readFileSync(new URL('../src-tauri/src/fastaiapi_gateway_commands.rs', import.meta.url), 'utf8');
-  assert.match(gateway, /"ensure_group_key"[\s\S]*key_and_models[\s\S]*create_provider/);
+  assert.match(gateway, /"ensure_group_key"[\s\S]*key_secret[\s\S]*create_provider/);
   assert.match(gateway, /format!\("fastaiapi:\{\}:", platform\.id\(\)\)/);
   assert.match(gateway, /enable_binding\(&ctx, &ToolId::Codex, binding\)/);
   const commands = readFileSync(new URL('../src-tauri/src/fastaiapi_commands.rs', import.meta.url), 'utf8');
@@ -94,8 +94,8 @@ test('auto key routing syncs each group key into the gateway and keeps Codex on 
   // 首次登录默认同步；用户手动关闭后不自动重开。
   assert.match(gateway, /map_or\(true, \|value\| value\.trim\(\) != "off"\)/);
   // 开关显示实际状态：默认开启但没接管（Codex 在用别的连接）时显示为关。
-  assert.match(account, /role="switch" aria-checked=\{autoKey\.enabled\}/);
-  assert.match(account, /if \(status\.eligible\) void autoKeyAction\("enable", true, value\.model\)/);
+  assert.match(account, /role="switch" aria-checked=\{autoKey\.enabled \|\| autoKeyStarting\}/);
+  assert.match(account, /if \(status\.eligible\) \{\s*if \(!status\.enabled\) setAutoKeyStarting\(true\);\s*void autoKeyAction\("enable", true, value\.model\)/);
   assert.match(gateway, /"eligible":wanted\(platform\) && \(on \|\| takeover_allowed\(platform, &gateway, &settings, !preference_path\(platform\)\.exists\(\)\)\)/);
   // 初始化失败显示原因，避免页面无声地停在未开启、未设置。
   assert.match(account, /catch \(failure\) \{\s+setError\(String\(failure\)\);/);

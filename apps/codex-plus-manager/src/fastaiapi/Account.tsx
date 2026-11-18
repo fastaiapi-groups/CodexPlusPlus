@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 
 const logo = new URL("./logo.svg", import.meta.url).href;
 import "./account.css";
@@ -13,7 +13,7 @@ import { MediaModels } from "./MediaModels";
 import { mediaStatusCache } from "./mediaStatusCache";
 import "./gate.css";
 import { ModelPicker } from "./ModelPicker";
-import { createModelDirectory, loadModelDirectory, type GroupCatalogs } from "./modelDirectory";
+import { catalogModels, createModelDirectory, loadModelDirectory, type GroupCatalogs } from "./modelDirectory";
 import { ModelDirectoryContext } from "./ModelDirectoryContext";
 import type { ModelGroupKey } from "./modelGroups";
 
@@ -99,6 +99,15 @@ function AccountGate({children, register, setRegister}: {children: ReactNode; re
   // 多分组自动换 Key：各分组的 Key 同步进 Codex++ 网关，Codex 换模型时由网关选对应分组的 Key。
   const [autoKey, setAutoKey] = useState<{enabled: boolean; groups: number; wanted: boolean}>({enabled: false, groups: 0, wanted: true});
   const [autoKeyBusy, setAutoKeyBusy] = useState(false);
+  // 登录后默认开启：后台首次同步要逐个分组建 Key，期间开关和文字模型先按「已开启、默认模型」显示，
+  // 同步失败再回到实际状态并显示原因。
+  const [autoKeyStarting, setAutoKeyStarting] = useState(false);
+  const directorySnapshot = useSyncExternalStore(directory.subscribe, directory.snapshot);
+  const plannedTextModel = useMemo(() => {
+    const models = new Set(Array.from(directorySnapshot.directory?.catalogs.values() ?? []).flatMap(catalogModels));
+    return ["gpt-6.1-sol", "gpt-5.6-sol"].find(model => models.has(model)) ?? "";
+  }, [directorySnapshot]);
+  const textModel = configuration.model || (autoKeyStarting ? plannedTextModel : "");
   type AutoKeyStatus = {enabled: boolean; groups: number; wanted: boolean; eligible?: boolean; model?: string};
   // 同步要逐个分组读目录和 Key，放后台跑，不锁住整个页面。
   const autoKeyAction = async (action: "enable" | "disable", silent = false, model = configuration.model) => {
@@ -117,6 +126,7 @@ function AccountGate({children, register, setRegister}: {children: ReactNode; re
       setError(String(failure));
     } finally {
       setAutoKeyBusy(false);
+      setAutoKeyStarting(false);
     }
   };
   const [settings, setSettings] = useState<{registration_enabled?: boolean; email_verify_enabled?: boolean; invitation_code_enabled?: boolean; captcha_required?: boolean} | null>(null);
@@ -155,7 +165,10 @@ function AccountGate({children, register, setRegister}: {children: ReactNode; re
       void invoke<AutoKeyStatus>("fastaiapi_auto_key", {action: "status"}).then(status => {
         if (disposed) return;
         setAutoKey({enabled: status.enabled, groups: status.groups, wanted: status.wanted});
-        if (status.eligible) void autoKeyAction("enable", true, value.model);
+        if (status.eligible) {
+          if (!status.enabled) setAutoKeyStarting(true);
+          void autoKeyAction("enable", true, value.model);
+        }
       }).catch(() => {});
     }).catch(error => {if (!disposed) setError(String(error));});
     return () => {disposed = true;};
@@ -185,11 +198,11 @@ function AccountGate({children, register, setRegister}: {children: ReactNode; re
       <p className="fast-muted">勾选后，账号密码仅保存在 macOS 系统钥匙串。取消勾选即可清除；未勾选不保存密码。</p>
     </form> : <>
       <div className="fast-endpoint"><span>模型服务</span><strong>{origin}<span>/v1</span></strong><small>已连接你的 {platformName} 账户</small></div>
-      {officialMode && <p className="fast-muted">当前 Codex 使用官方账号，下方保留你的 {platformName} 模型配置。</p>}
+      {officialMode && !autoKeyStarting && !autoKey.enabled && <p className="fast-muted">当前 Codex 使用官方账号，下方保留你的 {platformName} 模型配置。</p>}
       {!officialMode && configuration.active === false && <p className="fast-muted">Codex 文字对话当前使用的是其他连接。点击「切换文字模型」并确认后，才会改用 {platformName}。</p>}
-      <div className="fast-auto-key"><p className="fast-muted"><strong>多分组自动换 Key</strong>{autoKeyBusy ? " · 正在同步分组 Key…" : autoKey.enabled ? ` · 已开启，${autoKey.groups} 个分组` : !officialMode && configuration.active === false ? " · 未开启（Codex 正在使用其他连接，打开开关即改用本平台）" : " · 未开启"}<br/>开启后自动同步各分组的 Key，在 Codex 里换模型时使用该模型所在分组的 Key；没有 Key 的分组会自动创建。Codex 经本机 Codex++ 网关转发，使用期间 Codex++ 需保持运行。</p><div>{autoKey.enabled && <button type="button" disabled={busy || autoKeyBusy} onClick={() => void autoKeyAction("enable")}>立即同步</button>}<button type="button" role="switch" aria-checked={autoKey.enabled} aria-label="多分组自动换 Key" className="fast-auto-key-switch" disabled={busy || autoKeyBusy} onClick={() => void autoKeyAction(autoKey.enabled ? "disable" : "enable")}><i/></button></div></div>
-      <MediaModels key={routes.selected} textModel={configuration.model} textKeyId={configuration.key_id ?? undefined} textPicker={
-        <ModelPicker keyId={configuration.key_id ?? 0} value={configuration.model ?? ""}
+      <div className="fast-auto-key"><p className="fast-muted"><strong>多分组自动换 Key</strong>{autoKeyStarting ? " · 正在开启，同步分组 Key…" : autoKeyBusy ? " · 正在同步分组 Key…" : autoKey.enabled ? ` · 已开启，${autoKey.groups} 个分组` : !officialMode && configuration.active === false ? " · 未开启（Codex 正在使用其他连接，打开开关即改用本平台）" : " · 未开启"}<br/>开启后自动同步各分组的 Key，在 Codex 里换模型时使用该模型所在分组的 Key；没有 Key 的分组会自动创建。Codex 经本机 Codex++ 网关转发，使用期间 Codex++ 需保持运行。</p><div>{autoKey.enabled && <button type="button" disabled={busy || autoKeyBusy} onClick={() => void autoKeyAction("enable")}>立即同步</button>}<button type="button" role="switch" aria-checked={autoKey.enabled || autoKeyStarting} aria-label="多分组自动换 Key" className="fast-auto-key-switch" disabled={busy || autoKeyBusy} onClick={() => void autoKeyAction(autoKey.enabled ? "disable" : "enable")}><i/></button></div></div>
+      <MediaModels key={routes.selected} textModel={textModel} textKeyId={configuration.key_id ?? undefined} textPicker={
+        <ModelPicker keyId={configuration.key_id ?? 0} value={textModel ?? ""}
           busy={busy} onApply={async ({model, keyId}) => {
             setConfiguration({key_id: keyId, model, active: true});
             setNotice("默认分组和模型已更新，重启 Codex 生效。");
