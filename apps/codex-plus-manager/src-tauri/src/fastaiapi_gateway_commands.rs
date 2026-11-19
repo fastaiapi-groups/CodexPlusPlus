@@ -385,7 +385,14 @@ fn scoped_excludes(
 }
 
 fn connect(platform: Platform, preferred: &str) -> Result<(), String> {
-    let ctx = context();
+    // 先确保本机网关在监听，再改 Codex 配置：网关起不来（端口被别的程序或另一个 Codex++ 占着）时
+    // 不能先把 Codex 指过去，否则 Codex 拿着这边的 token 打到别人的网关上，只会 401 或连不上。
+    let port = codex_plus_core::resident_helper::resident_helper_port()
+        .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port);
+    codex_plus_core::resident_helper::ensure_resident_helper(port).map_err(|error| {
+        format!("本地网关没能在端口 {port} 启动，Codex 未做改动：{error:#}")
+    })?;
+    let ctx = ApplyContext::default_paths(port);
     // 接入网关要写 Codex 配置；「只用增强功能」模式留下的总开关关闭状态在这里打开，登录后才能直接用。
     let mut settings = ctx.settings.load().map_err(|_| "无法读取本地配置")?;
     if !settings.relay_profiles_enabled {
@@ -407,6 +414,7 @@ fn connect(platform: Platform, preferred: &str) -> Result<(), String> {
             .to_owned();
     }
     apply::enable_binding(&ctx, &ToolId::Codex, binding).map_err(text)?;
+    crate::gateway_commands::register_shared_tokens();
     // Codex 当前连接已改为网关：让主界面重读配置，不再显示「当前 Codex 使用官方账号」。
     crate::gateway_commands::notify_settings_changed();
     if crate::commands::sync_resident_helper().is_none() {

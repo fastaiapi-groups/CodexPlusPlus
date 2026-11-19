@@ -1596,14 +1596,18 @@ pub struct BackendSettings {
     pub protocol_proxy_map_unlisted_models: bool,
     /// 本地协议代理（helper）单次 HTTP 请求体上限，单位 MiB。
     ///
-    /// 默认 128 MiB：1M 上下文窗口的长会话（带截图历史）实测请求体可到 ~50 MB，
-    /// 旧的 32 MiB 硬上限会让长会话直接返回 413 并中断对话。范围 32~512 MiB；
+    /// 默认 512 MiB（允许的最大值）：带大量截图 / 图片历史的长会话请求体会超过 128 MiB，
+    /// 直接返回 413 中断对话。范围 32~512 MiB；
     /// 环境变量 `CODEX_PLUS_MAX_HTTP_BODY_BYTES`（字节）仍可覆盖本设置。
     #[serde(
         rename = "helperMaxRequestBodyMib",
         default = "default_helper_max_request_body_mib"
     )]
     pub helper_max_request_body_mib: u32,
+    /// 请求体上限是否已按新默认迁移过：旧版本把当时的默认 128 MiB 写进了设置文件，
+    /// 首次读取时把它升到 512 MiB；迁移后用户再手动选 128 会保留。
+    #[serde(rename = "helperMaxRequestBodyMibMigrated", default)]
+    pub helper_max_request_body_mib_migrated: bool,
     /// 按工具分区的配置。`tools.codex` 是上面那批扁平字段的镜像（写盘时同步），
     /// 其它工具（Grok / 后续工具）只存在这里。见 `crate::tools`。
     #[serde(rename = "tools", default)]
@@ -1742,6 +1746,7 @@ impl Default for BackendSettings {
                 default_protocol_proxy_auto_retry_commit_delay_ms(),
             protocol_proxy_map_unlisted_models: false,
             helper_max_request_body_mib: default_helper_max_request_body_mib(),
+            helper_max_request_body_mib_migrated: true,
             tools: BTreeMap::new(),
             active_tool: ToolId::Codex,
         }
@@ -2303,12 +2308,13 @@ pub fn clamp_protocol_proxy_auto_retry_commit_delay_ms(value: u64) -> u64 {
     value.min(10_000)
 }
 
-/// 本地协议代理请求体默认上限：128 MiB。
+/// 本地协议代理请求体默认上限：512 MiB（允许的最大值）。
 ///
-/// 依据：1M 上下文窗口的长会话（历史里带 Computer Use 截图）实测请求体约 33 MB
-/// 且仍在增长，对应 1M tokens 约 50 MB；旧的 32 MiB 硬上限会在正常长会话里直接
-/// 返回 413 并中断对话。128 MiB 给 1M 窗口留出约 2.5 倍余量。
-pub const DEFAULT_HELPER_MAX_REQUEST_BODY_MIB: u32 = 128;
+/// 依据：带大量截图 / 图片历史的长会话请求体实测会超过 128 MiB，直接返回 413 中断对话；
+/// 请求体只在单次请求期间缓冲，默认放到最大，由用户按需调小。
+pub const DEFAULT_HELPER_MAX_REQUEST_BODY_MIB: u32 = 512;
+/// 旧版本的默认上限：设置文件里留着这个值且未迁移时，视为没改过，升到新默认。
+const LEGACY_DEFAULT_HELPER_MAX_REQUEST_BODY_MIB: u32 = 128;
 /// 请求体上限下限：低于 32 MiB 会误伤正常请求。
 pub const MIN_HELPER_MAX_REQUEST_BODY_MIB: u32 = 32;
 /// 请求体上限上限：helper 会整段缓冲请求体，再高内存开销不可控。
@@ -3899,6 +3905,12 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         clamp_protocol_proxy_auto_retry_commit_delay_ms(
             settings.protocol_proxy_auto_retry_commit_delay_ms,
         );
+    if !settings.helper_max_request_body_mib_migrated {
+        if settings.helper_max_request_body_mib == LEGACY_DEFAULT_HELPER_MAX_REQUEST_BODY_MIB {
+            settings.helper_max_request_body_mib = DEFAULT_HELPER_MAX_REQUEST_BODY_MIB;
+        }
+        settings.helper_max_request_body_mib_migrated = true;
+    }
     settings.helper_max_request_body_mib =
         clamp_helper_max_request_body_mib(settings.helper_max_request_body_mib);
     // 扁平字段始终是 Codex 的唯一事实来源，这里把它镜像进 tools.codex；

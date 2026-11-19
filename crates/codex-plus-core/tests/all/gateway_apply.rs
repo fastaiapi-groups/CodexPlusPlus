@@ -335,6 +335,121 @@ fn port_change_rewrites_enabled_agents() {
 }
 
 #[test]
+fn foreign_gateway_token_in_codex_is_rewritten_on_startup() {
+    // 另一份状态目录的 Codex++ 在同一端口写过 Codex 配置：token 不是本实例的，网关会一直 401。
+    let fixture = fixture(57393);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    let mut direct = codex_plus_core::provider_import::pool_relay_profile(
+        "直连",
+        "https://api.direct.test/v1",
+        "sk-direct",
+        RelayProtocol::Responses,
+        "gpt-direct",
+        "gpt-direct",
+        &[],
+    )
+    .unwrap();
+    direct.id = "direct".into();
+    direct.relay_mode = RelayMode::PureApi;
+    codex_plus_core::relay_config::normalize_relay_profile_for_storage(&mut direct).unwrap();
+    let mut seeded = BackendSettings::default();
+    seeded.relay_profiles_enabled = true;
+    seeded.relay_profiles = vec![direct];
+    seeded.active_relay_id = "direct".into();
+    codex_plus_core::relay_switch::switch_relay_profile_in_home(
+        &ctx.settings,
+        &ctx.codex_home,
+        seeded,
+        "direct",
+    )
+    .unwrap();
+    let gateway = enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    let ours = gateway.binding(&ToolId::Codex).unwrap().token.clone();
+    let live = |name: &str| std::fs::read_to_string(ctx.codex_home.join(name)).unwrap();
+    assert!(live("auth.json").contains(&ours), "{}", live("auth.json"));
+    // 端口没变、token 也对：不重写。
+    assert_eq!(reapply_if_port_changed(ctx).unwrap(), 0);
+
+    for name in ["auth.json", "config.toml"] {
+        let text = live(name).replace(&ours, "cpx-gw-codex-foreign");
+        std::fs::write(ctx.codex_home.join(name), text).unwrap();
+    }
+    assert_eq!(reapply_if_port_changed(ctx).unwrap(), 1);
+    assert!(live("auth.json").contains(&ours), "{}", live("auth.json"));
+    assert!(!live("auth.json").contains("cpx-gw-codex-foreign"));
+    assert_eq!(reapply_if_port_changed(ctx).unwrap(), 0);
+}
+
+#[test]
+fn running_heal_repairs_codex_gateway_drift_without_stealing_a_live_instance() {
+    use codex_plus_core::gateway::apply::{
+        codex_live_gateway_port, codex_live_token_accepted, heal_codex_gateway,
+    };
+    let fixture = fixture(57392);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    let mut direct = codex_plus_core::provider_import::pool_relay_profile(
+        "直连",
+        "https://api.direct.test/v1",
+        "sk-direct",
+        RelayProtocol::Responses,
+        "gpt-direct",
+        "gpt-direct",
+        &[],
+    )
+    .unwrap();
+    direct.id = "direct".into();
+    direct.relay_mode = RelayMode::PureApi;
+    codex_plus_core::relay_config::normalize_relay_profile_for_storage(&mut direct).unwrap();
+    let mut seeded = BackendSettings::default();
+    seeded.relay_profiles_enabled = true;
+    seeded.relay_profiles = vec![direct];
+    seeded.active_relay_id = "direct".into();
+    codex_plus_core::relay_switch::switch_relay_profile_in_home(
+        &ctx.settings,
+        &ctx.codex_home,
+        seeded,
+        "direct",
+    )
+    .unwrap();
+    let gateway = enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    let ours = gateway.binding(&ToolId::Codex).unwrap().token.clone();
+    let live = |name: &str| std::fs::read_to_string(ctx.codex_home.join(name)).unwrap();
+    let rewrite = |from: &str, to: &str| {
+        for name in ["auth.json", "config.toml"] {
+            let text = live(name).replace(from, to);
+            std::fs::write(ctx.codex_home.join(name), text).unwrap();
+        }
+    };
+    assert_eq!(codex_live_gateway_port(&ctx.codex_home), Some(57392));
+    assert!(!heal_codex_gateway(ctx).unwrap(), "一切正常时不动");
+
+    // 1. 指向本端口但 token 被别人改了：网关先放行这把 token，后台自愈改回本实例的。
+    rewrite(&ours, "cpx-gw-codex-foreign");
+    assert!(codex_live_token_accepted(&ctx.codex_home, 57392, "cpx-gw-codex-foreign"));
+    assert!(!codex_live_token_accepted(&ctx.codex_home, 57392, "cpx-gw-codex-guess"));
+    assert!(!codex_live_token_accepted(&ctx.codex_home, 57399, "cpx-gw-codex-foreign"));
+    assert!(heal_codex_gateway(ctx).unwrap());
+    assert!(live("auth.json").contains(&ours), "{}", live("auth.json"));
+    assert!(!heal_codex_gateway(ctx).unwrap());
+
+    // 2. 另一个实例还活着（端口有人监听）：不抢。
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    rewrite(":57392/", &format!(":{other_port}/"));
+    rewrite(&ours, "cpx-gw-codex-other");
+    assert!(!heal_codex_gateway(ctx).unwrap());
+    assert!(live("config.toml").contains(&format!(":{other_port}/gw/codex")));
+
+    // 3. 那个实例退出了（端口没人监听）：接回本实例。
+    drop(other);
+    assert!(heal_codex_gateway(ctx).unwrap());
+    assert_eq!(codex_live_gateway_port(&ctx.codex_home), Some(57392));
+    assert!(live("auth.json").contains(&ours), "{}", live("auth.json"));
+}
+
+#[test]
 fn grok_enable_writes_gateway_endpoint_and_disable_restores_profile() {
     let fixture = fixture(57394);
     let ctx = &fixture.ctx;

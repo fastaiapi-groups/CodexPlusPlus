@@ -62,6 +62,12 @@ pub fn default_app_state_dir() -> PathBuf {
     default_state_base_dir()
 }
 
+/// 本机所有 Codex++ 实例共用的目录（家目录下的默认状态目录，不受 `CODEX_PLUS_STATE_DIR` 覆盖）。
+/// 开发实例和发行版的状态目录不同，但要互认对方签发的网关 token 时用这里。
+pub fn shared_state_dir() -> PathBuf {
+    default_state_base_dir()
+}
+
 fn default_state_base_dir() -> PathBuf {
     if let Some(home_dir) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) {
         return home_dir.join(APP_STATE_DIR);

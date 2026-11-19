@@ -2895,6 +2895,7 @@ pub fn start_from_saved_state_in_background() {
 pub fn start_from_saved_state() {
     // Codex 在 WSL 里运行时（仅 Windows）定期核对网关的 WSL 网卡地址：WSL 往往比 Codex++ 晚启动（#2773）。
     codex_plus_core::wsl_network::start_codex_gateway_wsl_watch();
+    start_codex_gateway_heal_watch();
     let Ok(gateway) = GatewayStore::default().load() else {
         return;
     };
@@ -2917,6 +2918,48 @@ pub fn start_from_saved_state() {
             serde_json::json!({ "message": format!("{error:#}") }),
         );
     }
+}
+
+/// 把本实例各 Agent 绑定的网关 token 登记到本机共享登记表，让本机其他 Codex++ 实例的网关也认
+/// （见 [`codex_plus_core::gateway::shared_tokens`]）。没变化时不写盘。
+pub(crate) fn register_shared_tokens() {
+    if let Ok(gateway) = GatewayStore::default().load() {
+        let tokens: Vec<String> = gateway
+            .bindings
+            .values()
+            .map(|binding| binding.token.clone())
+            .filter(|token| !token.is_empty())
+            .collect();
+        codex_plus_core::gateway::shared_tokens::register(&tokens);
+    }
+}
+
+/// 运行中定期自愈 Codex 的网关接入：token 被另一份 Codex++ 改掉、或 Codex 指向的网关端口已经没人监听时，
+/// 把 Codex 配置改回本实例（见 [`apply::heal_codex_gateway`]）。只起一个线程。
+fn start_codex_gateway_heal_watch() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("codex-plus-gateway-heal".to_string())
+        .spawn(|| loop {
+            register_shared_tokens();
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let Some(port) = codex_plus_core::resident_helper::resident_helper_port() else {
+                continue;
+            };
+            match apply::heal_codex_gateway(&ApplyContext::default_paths(port)) {
+                Ok(true) => notify_settings_changed(),
+                Ok(false) => {}
+                Err(error) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "gateway.codex_heal_failed",
+                        serde_json::json!({ "message": format!("{error:#}") }),
+                    );
+                }
+            }
+        });
 }
 
 /// 管理器退出时：用户要求的话（默认开）把走网关的 Agent 恢复成直连。

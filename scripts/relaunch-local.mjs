@@ -63,6 +63,46 @@ function refreshBundleIcon(target) {
   return true;
 }
 
+/**
+ * 把固定开发实例明显标成开发版，和发行版区分（幂等，每次重装都执行）：
+ *   - 显示名「Codex++ DEV」（Dock、菜单栏、访达）；bundle id 和目录名不变，避免 LaunchServices 堆出多个 Codex++
+ *   - LSEnvironment 里 CODEX_PLUS_DEV_BUILD=1：应用内的窗口标题和版本号据此加 DEV
+ *   - 独立网关端口 CODEX_PLUS_PROTOCOL_PROXY_PORT=57421：和发行版的 57321 分开，两者的网关 token 不同
+ *   - 图标叠橙色 DEV 角标（scripts/dev-badge-icon.swift）；有标记文件就不重复加，--refresh-icon 重建图标后再加
+ */
+function markDevBundle(target) {
+  const plist = path.join(target, "Contents", "Info.plist");
+  const plistSet = (key, type, value) => {
+    try {
+      execFileSync("/usr/libexec/PlistBuddy", ["-c", `Set :${key} ${value}`, plist], { stdio: "ignore" });
+    } catch {
+      execFileSync("/usr/libexec/PlistBuddy", ["-c", `Add :${key} ${type} ${value}`, plist], { stdio: "ignore" });
+    }
+  };
+  plistSet("CFBundleName", "string", "Codex++ DEV");
+  plistSet("CFBundleDisplayName", "string", "Codex++ DEV");
+  plistSet("LSEnvironment:CODEX_PLUS_DEV_BUILD", "string", "1");
+  plistSet("LSEnvironment:CODEX_PLUS_PROTOCOL_PROXY_PORT", "string", "57421");
+  let iconName = "AppIcon.icns";
+  try {
+    iconName = execFileSync("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleIconFile", plist], { encoding: "utf8" }).trim() || iconName;
+  } catch {
+    // Info.plist 没写图标名时用默认名
+  }
+  if (!iconName.endsWith(".icns")) iconName += ".icns";
+  const icns = path.join(target, "Contents", "Resources", iconName);
+  const marker = path.join(target, "Contents", "Resources", ".dev-badge");
+  if (!existsSync(icns) || existsSync(marker)) return false;
+  const iconset = path.join(stagingDir, "dev-badge.iconset");
+  rmSync(iconset, { recursive: true, force: true });
+  execFileSync("iconutil", ["-c", "iconset", icns, "-o", iconset], { stdio: "inherit" });
+  execFileSync("swift", [path.join(root, "scripts", "dev-badge-icon.swift"), iconset], { stdio: "inherit" });
+  execFileSync("iconutil", ["-c", "icns", iconset, "-o", icns], { stdio: "inherit" });
+  writeFileSync(marker, "1\n");
+  console.log(`已给开发实例图标加 DEV 角标：${path.relative(root, icns)}`);
+  return true;
+}
+
 function localBundleProcessPattern(bundle) {
   // pgrep/pkill 使用扩展正则；Codex++.app 的加号必须按字面量匹配。
   return `${bundle}/Contents/MacOS/`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -120,7 +160,9 @@ mkdirSync(stagingDir, { recursive: true });
 cpSync(bundle, stagingBundle, { recursive: true, verbatimSymlinks: true });
 cpSync(builtBinary, path.join(stagingBundle, "Contents", "MacOS", "CodexPlusPlus"));
 chmodSync(path.join(stagingBundle, "Contents", "MacOS", "CodexPlusPlus"), 0o755);
-const iconUpdated = refreshIcon && refreshBundleIcon(stagingBundle);
+const iconRebuilt = refreshIcon && refreshBundleIcon(stagingBundle);
+if (iconRebuilt) rmSync(path.join(stagingBundle, "Contents", "Resources", ".dev-badge"), { force: true });
+const iconUpdated = markDevBundle(stagingBundle) || iconRebuilt;
 // Developer ID 证书按 Team ID 记账，重建后 TCC 授权（屏幕录制等）不会因 cdhash 变化而失效。
 // ad-hoc（"-"）则每次都产生新 cdhash，必须在系统设置里重新授权。
 // 只在 /usr/bin/security 能找到证书时用 Developer ID，否则回退 ad-hoc。

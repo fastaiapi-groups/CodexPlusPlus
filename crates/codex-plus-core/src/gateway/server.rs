@@ -135,7 +135,21 @@ pub(crate) async fn handle(
         .or_else(|| header_value_from_headers(headers, "x-goog-api-key"))
         .or(query_key)
         .unwrap_or_default();
-    if !token_matches(&binding.token, provided.trim()) {
+    // token 对不上但确实来自本机指向这里的 Codex（配置被另一份 Codex++ 写过）：放行，配置由后台自愈改回。
+    // 或者是本机另一个 Codex++ 实例签发的（开发版 / 发行版共用 `~/.codex`，Codex 只在启动时读一次配置）。
+    let adopted = !token_matches(&binding.token, provided.trim())
+        && (crate::gateway::shared_tokens::is_known(agent.as_str(), provided.trim())
+            || (agent == ToolId::Codex
+                && crate::gateway::apply::codex_live_token_accepted(
+                    &crate::relay_config::default_codex_home_dir(),
+                    crate::resident_helper::resident_helper_port()
+                        .unwrap_or_else(crate::protocol_proxy::protocol_proxy_port),
+                    provided.trim(),
+                )));
+    if adopted {
+        log_helper_response("gateway.token_adopted", method, path, "adopted", remote_addr_text.clone());
+    }
+    if !adopted && !token_matches(&binding.token, provided.trim()) {
         log_helper_response(
             "gateway.unauthorized",
             method,

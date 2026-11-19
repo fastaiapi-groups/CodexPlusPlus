@@ -466,6 +466,17 @@
   white-space: nowrap;
 }
 
+:root .shell .cx-dev-badge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: #ff6b00;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
 /* ── 内容区 ──────────────────────────────────────────────────── */
 
 :root .shell .screen {

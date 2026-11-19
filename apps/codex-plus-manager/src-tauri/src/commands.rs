@@ -353,9 +353,16 @@ pub struct OverviewPayload {
     pub latest_launch: Option<LaunchStatus>,
     pub runtime_health: crate::runtime_health::RuntimeHealth,
     pub current_version: String,
+    /// 本地开发实例（固定 bundle 的 LSEnvironment 带 `CODEX_PLUS_DEV_BUILD=1`），界面据此标 DEV。
+    pub dev_build: bool,
     pub update_status: String,
     pub settings_path: String,
     pub logs_path: String,
+}
+
+/// 是否本地开发实例：`scripts/relaunch-local.mjs` 给固定 bundle 写的 `CODEX_PLUS_DEV_BUILD=1`。
+pub fn dev_build() -> bool {
+    std::env::var("CODEX_PLUS_DEV_BUILD").is_ok_and(|value| value.trim() == "1")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1080,6 +1087,7 @@ pub async fn load_overview() -> CommandResult<OverviewPayload> {
                 latest_launch: None,
                 runtime_health: crate::runtime_health::RuntimeHealth::unavailable(),
                 current_version: codex_plus_core::version::VERSION.to_string(),
+                dev_build: dev_build(),
                 update_status: "not_checked".to_string(),
                 settings_path: codex_plus_core::paths::default_settings_path()
                     .to_string_lossy()
@@ -1102,6 +1110,7 @@ pub async fn load_overview() -> CommandResult<OverviewPayload> {
             latest_launch,
             runtime_health,
             current_version: codex_plus_core::version::VERSION.to_string(),
+            dev_build: dev_build(),
             update_status: "not_checked".to_string(),
             settings_path: codex_plus_core::paths::default_settings_path()
                 .to_string_lossy()
@@ -10790,6 +10799,7 @@ fn diagnostics_report() -> String {
             latest_launch,
             runtime_health,
             current_version: codex_plus_core::version::VERSION.to_string(),
+            dev_build: dev_build(),
             update_status: "not_checked".to_string(),
             settings_path: codex_plus_core::paths::default_settings_path()
                 .to_string_lossy()

@@ -2278,7 +2278,108 @@ pub fn sync_codex_wsl_endpoint(ctx: &ApplyContext) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// 网关端口变了（例如 Windows 端口被占后换了新端口）：重写所有开着的 Agent 配置。
+/// Codex 配置里带着网关 token，但不是本实例绑定的那把（被另一份状态目录的 Codex++ 写过、
+/// 或状态目录重置后 token 重新生成）：Codex 发来的请求会被网关 401，需要重写。
+/// 配置里没有网关 token（没接网关、或借了官方登录）时不算。
+fn codex_token_stale(ctx: &ApplyContext, expected: &str) -> bool {
+    let tokens: Vec<String> = CODEX_LIVE_FILES
+        .iter()
+        .filter_map(|name| std::fs::read_to_string(ctx.codex_home.join(name)).ok())
+        .flat_map(|text| gateway_tokens_in(&text))
+        .collect();
+    !expected.is_empty() && !tokens.is_empty() && !tokens.iter().any(|token| token == expected)
+}
+
+/// Codex 实时配置里网关地址的端口（`…:<端口>/gw/codex`）；没指向网关时为 None。
+pub fn codex_live_gateway_port(codex_home: &std::path::Path) -> Option<u16> {
+    let text = std::fs::read_to_string(codex_home.join(CODEX_LIVE_FILES[0])).ok()?;
+    let end = text.find("/gw/codex")?;
+    let head = &text[..end];
+    let digits = head.len() - head.chars().rev().take_while(char::is_ascii_digit).count();
+    if digits == head.len() || !head[..digits].ends_with(':') {
+        return None;
+    }
+    head[digits..].parse().ok()
+}
+
+/// 网关收到的 token 对不上时用：Codex 实时配置正指向本网关端口，且这把 token 就是 Codex 配置里写着的，
+/// 说明请求来自本机这个 Codex（配置被另一份状态目录的 Codex++ 写过）。能读到这个文件的进程同样能读到
+/// 网关自己的 token，放行不降低安全性；配置文件随后由 [`heal_codex_gateway`] 改回本实例的 token。
+pub fn codex_live_token_accepted(codex_home: &std::path::Path, port: u16, provided: &str) -> bool {
+    provided.starts_with(super::store::CLIENT_TOKEN_PREFIX)
+        && codex_live_gateway_port(codex_home) == Some(port)
+        && CODEX_LIVE_FILES
+            .iter()
+            .filter_map(|name| std::fs::read_to_string(codex_home.join(name)).ok())
+            .any(|text| gateway_tokens_in(&text).iter().any(|token| token == provided))
+}
+
+fn port_listening(port: u16) -> bool {
+    std::net::TcpStream::connect_timeout(
+        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        std::time::Duration::from_millis(500),
+    )
+    .is_ok()
+}
+
+/// 运行中自愈 Codex 的网关接入（后台定期调用）。重写 Codex 配置指回本实例的情况：
+/// - Codex 指向本网关端口，但 token 不是本实例的（否则每个请求都 401）；
+/// - Codex 指向的网关端口已经没有人监听（另一个 Codex++ 实例退出了）。
+///
+/// 不动的情况：绑定没开、Codex 已被用户切到别的供应商、Codex 指向的另一个网关还活着（另一个实例在用）。
+/// 返回是否重写了。
+pub fn heal_codex_gateway(ctx: &ApplyContext) -> anyhow::Result<bool> {
+    let gateway = ctx.gateway.load()?;
+    let Some(binding) = gateway.binding(&ToolId::Codex).filter(|binding| binding.enabled) else {
+        return Ok(false);
+    };
+    if taken_over(ctx, &ToolId::Codex).is_some() {
+        return Ok(false);
+    }
+    let Some(live_port) = codex_live_gateway_port(&ctx.codex_home) else {
+        return Ok(false);
+    };
+    let reason = if live_port == ctx.port {
+        if !codex_token_stale(ctx, &binding.token) {
+            return Ok(false);
+        }
+        "token_mismatch"
+    } else if port_listening(live_port) {
+        return Ok(false);
+    } else {
+        "gateway_port_dead"
+    };
+    let mut binding = binding.clone();
+    binding.restore.applied_port = Some(ctx.port);
+    write_agent_config(ctx, &ToolId::Codex, &binding)?;
+    ctx.gateway.update(|latest| {
+        if let Some(target) = latest.bindings.get_mut(ToolId::Codex.as_str()) {
+            target.restore.applied_port = Some(ctx.port);
+        }
+        Ok(())
+    })?;
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "gateway.codex_healed",
+        json!({ "reason": reason, "from_port": live_port, "port": ctx.port }),
+    );
+    Ok(true)
+}
+
+/// 文本里出现的网关 token（`cpx-gw-` 开头，字母数字和连字符）。
+fn gateway_tokens_in(text: &str) -> Vec<String> {
+    let prefix = super::store::CLIENT_TOKEN_PREFIX;
+    text.match_indices(prefix)
+        .map(|(start, _)| {
+            text[start..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                .collect()
+        })
+        .collect()
+}
+
+/// 网关端口变了（例如 Windows 端口被占后换了新端口），或 Codex 配置里的网关 token 不是本实例的：
+/// 重写所有开着的 Agent 配置。
 /// 某个 Agent 失败时继续其它的，只记录成功项的端口，最后返回第一个错误。
 pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     let gateway = ctx.gateway.load()?;
@@ -2287,7 +2388,12 @@ pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     let agents = gateway
         .bindings
         .iter()
-        .filter(|(_, binding)| binding.enabled && binding.restore.applied_port != Some(ctx.port))
+        .filter(|(agent, binding)| {
+            binding.enabled
+                && (binding.restore.applied_port != Some(ctx.port)
+                    || (ToolId::parse(agent) == ToolId::Codex
+                        && codex_token_stale(ctx, &binding.token)))
+        })
         .map(|(agent, _)| ToolId::parse(agent))
         .collect::<Vec<_>>();
     for agent in agents {

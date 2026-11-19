@@ -5835,7 +5835,7 @@ mod computer_use_tests {
 }
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-/// 默认请求体上限 128 MiB；与设置项默认值共用同一组常量，避免两处漂移。
+/// 默认请求体上限 512 MiB；与设置项默认值共用同一组常量，避免两处漂移。
 const DEFAULT_HTTP_BODY_BYTES: usize =
     crate::settings::DEFAULT_HELPER_MAX_REQUEST_BODY_MIB as usize * 1024 * 1024;
 /// 允许的最低请求体上限 32 MiB；更低会误伤正常请求。
@@ -5940,7 +5940,7 @@ impl HttpRequestReadError {
         Self {
             status: "413 Payload Too Large",
             message: format!(
-                "HTTP 请求体超过 {limit_mib} MiB（{limit} 字节）上限：请在 Codex++「代理设置」调大「请求体上限」，或设置环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES"
+                "HTTP 请求体超过 {limit_mib} MiB（{limit} 字节）上限：对话历史太大：在 Codex 里压缩对话（/compact）或新开对话；也可在 Codex++「聚合网关 → 网关设置」调大「请求体上限」（最高 512 MiB），或设置环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES"
             ),
         }
     }
@@ -8948,14 +8948,14 @@ mod tests {
     }
 
     #[test]
-    fn http_body_limit_defaults_to_128_mib_and_resolves_env_over_setting() {
+    fn http_body_limit_defaults_to_512_mib_and_resolves_env_over_setting() {
         let mib = 1024 * 1024;
-        assert_eq!(DEFAULT_HTTP_BODY_BYTES, 128 * mib);
+        assert_eq!(DEFAULT_HTTP_BODY_BYTES, 512 * mib);
         assert_eq!(MIN_HTTP_BODY_BYTES, 32 * mib);
         assert_eq!(MAX_HTTP_BODY_BYTES, 512 * mib);
         assert_eq!(
             resolve_http_body_bytes(None, DEFAULT_HTTP_BODY_BYTES),
-            128 * mib
+            512 * mib
         );
 
         // 设置值生效；越界值夹取到 32~512 MiB。

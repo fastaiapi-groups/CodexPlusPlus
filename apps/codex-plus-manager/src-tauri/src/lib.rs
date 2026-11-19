@@ -296,6 +296,11 @@ pub fn run() {
             };
             lightweight::install_ready_listener(app.handle());
             build_main_window(app.handle(), url, !start_minimized)?;
+            if commands::dev_build()
+                && let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL)
+            {
+                let _ = window.set_title(&dev_window_title("Codex++"));
+            }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
             // Codex 钩子的分发条目里写的是程序绝对路径：程序换了位置（更新、换安装目录）后
@@ -1103,7 +1108,16 @@ fn update_tray_labels<R: tauri::Runtime>(
         }
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.set_title(&window_title);
+        let _ = window.set_title(&dev_window_title(&window_title));
+    }
+}
+
+/// 本地开发实例的窗口标题加「DEV」，和发行版一眼区分。
+fn dev_window_title(title: &str) -> String {
+    if commands::dev_build() && !title.contains("DEV") {
+        format!("{title} DEV")
+    } else {
+        title.to_owned()
     }
 }
 

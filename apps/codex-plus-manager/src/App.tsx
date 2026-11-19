@@ -437,6 +437,8 @@ type OverviewResult = CommandResult<{
     codex_unattached?: boolean;
   };
   current_version: string;
+  /** 本地开发实例（bundle 的 LSEnvironment 带 CODEX_PLUS_DEV_BUILD=1）；发行版和旧后端没有或为 false。 */
+  dev_build?: boolean;
   update_status: string;
   settings_path: string;
   logs_path: string;
@@ -543,7 +545,7 @@ type BackendSettings = WhaleBalanceSettings & {
   protocolProxyAutoRetryCommitDelayMs: number;
   /** 把不在当前供应商模型列表里的请求模型（Codex 后台任务的 gpt-* / codex-auto-review）改写为该供应商默认模型。与 Rust `protocol_proxy_map_unlisted_models` 对应。 */
   protocolProxyMapUnlistedModels: boolean;
-  /** 本地协议代理单次请求体上限（MiB，32~512，默认 128）。与 Rust `helper_max_request_body_mib` 对应。 */
+  /** 本地协议代理单次请求体上限（MiB，32~512，默认 512）。与 Rust `helper_max_request_body_mib` 对应。 */
   helperMaxRequestBodyMib: number;
   codexAppCapacityAutoRetry: boolean;
   codexAppTurnRewind: boolean;
@@ -1628,7 +1630,7 @@ const defaultSettings: BackendSettings = {
   protocolProxyAutoRetryMode: "streaming",
   protocolProxyAutoRetryCommitDelayMs: 1000,
   protocolProxyMapUnlistedModels: false,
-  helperMaxRequestBodyMib: 128,
+  helperMaxRequestBodyMib: 512,
   codexAppCapacityAutoRetry: false,
   codexAppTurnRewind: false,
   codexAppStepwiseEnabled: false,
@@ -5164,6 +5166,7 @@ export function App() {
         route={route}
         theme={theme}
         version={overview?.current_version ?? update?.currentVersion ?? ""}
+        devBuild={overview?.dev_build === true}
         onOpenAgent={(toolId, destination) => void switchTool(toolId, destination ?? agentEntryRoute(toolId))}
         onNavigate={(next) => void navigate(next)}
         extensionPages={extensionPages}
@@ -6696,7 +6699,7 @@ function SharedServiceSettings({
           <CxRow
             detail={t("长上下文会话超过上限会报 413；调大会增加本地服务的内存占用。")}
             title={t("请求体上限")}
-            tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
+            tooltip={t("默认 512 MiB，可填 32~512。带大量截图 / 图片历史的长会话请求体会超过 128 MiB 并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
           >
             {number(form.helperMaxRequestBodyMib, 32, 512, "MiB", (next) => onFormChange({ ...form, helperMaxRequestBodyMib: next }), 16)}
           </CxRow>
@@ -17403,6 +17406,7 @@ function AppSidebar({
   route,
   theme,
   version,
+  devBuild,
   onOpenAgent,
   onNavigate,
   onToggleTheme,
@@ -17441,6 +17445,8 @@ function AppSidebar({
   route: Route;
   theme: Theme;
   version: string;
+  /** 本地开发实例：版本号后加 DEV 标签，和发行版区分。 */
+  devBuild?: boolean;
   /** 切到某个 Agent 并打开 `destination`（缺省为它的落脚页）。 */
   onOpenAgent: (toolId: ToolId, destination?: Route) => void;
   onNavigate: (route: Route) => void;
@@ -17538,7 +17544,7 @@ function AppSidebar({
           {!shown.length ? <p className="cx-side-empty">{t("没有匹配的设置")}</p> : null}
         </nav>
         <footer className="cx-side-foot">
-          <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}</span>
+          <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}{devBuild && <b className="cx-dev-badge" title="本地开发版">DEV</b>}</span>
           <button aria-label={languageLabel} className="cx-icon-button" onClick={() => toggleLanguage()} title={languageLabel} type="button">
             <Languages aria-hidden="true" />
           </button>
@@ -17784,7 +17790,7 @@ function AppSidebar({
       )}
       <footer className="cx-side-foot">
         <img alt="" className="cx-side-logo" draggable={false} src={APP_LOGO_URL} />
-        <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}</span>
+        <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}{devBuild && <b className="cx-dev-badge" title="本地开发版">DEV</b>}</span>
         <button
           aria-label={t("设置")}
           className="cx-icon-button"
@@ -18797,7 +18803,7 @@ function normalizeSettings(settings: BackendSettings): BackendSettings {
     protocolProxyAutoRetryCommitDelayMs: clampNumber(settings.protocolProxyAutoRetryCommitDelayMs ?? 1000, 0, 10000),
     protocolProxyAutoRetryIntervalSeconds: clampNumber(settings.protocolProxyAutoRetryIntervalSeconds ?? 2, 0, 30),
     protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(settings.protocolProxyAutoRetryStatusCodes),
-    helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 128, 32, 512),
+    helperMaxRequestBodyMib: clampNumber(settings.helperMaxRequestBodyMib ?? 512, 32, 512),
     codexAppDreamSkinPaused: settings.codexAppDreamSkinPaused === true,
     codexAppDreamSkinThemeConfig: normalizeDreamSkinTheme(settings.codexAppDreamSkinThemeConfig),
     codexAppDreamSkinImagePath: (settings.codexAppDreamSkinImagePath || "").trim(),

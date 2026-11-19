@@ -1,7 +1,7 @@
 // 本地协议代理请求体上限设置：默认值、落盘/读取、部分更新白名单与范围夹取。
 //
-// 背景：旧默认 32 MiB 会让 1M 上下文的长会话（请求体 ~33 MB+ 且仍在增长）直接
-// 收到 413 并中断对话，因此默认值改为 128 MiB，并提供 32~512 MiB 的设置项。
+// 背景：带大量截图历史的长会话请求体会超过 128 MiB 直接收到 413 并中断对话，
+// 因此默认值改为允许的最大值 512 MiB（旧默认 128 一次性迁移），设置项范围 32~512 MiB。
 // 与 proxy_auto_retry_settings.rs 一样，这里同时覆盖 `store.save()`（管理器整份保存）
 // 和 `store.update()`（`/settings/set` 部分更新白名单）：漏登记
 // merge_known_setting_fields 的键会 HTTP 200 但值不变，必须由测试守住。
@@ -9,13 +9,13 @@ use codex_plus_core::settings::{BackendSettings, SettingsStore};
 use serde_json::json;
 
 #[test]
-fn helper_body_limit_defaults_to_128_mib_for_old_settings() {
+fn helper_body_limit_defaults_to_512_mib_for_old_settings() {
     let defaults = BackendSettings::default();
-    assert_eq!(defaults.helper_max_request_body_mib, 128);
-    assert_eq!(defaults.helper_max_request_body_bytes(), 128 * 1024 * 1024);
+    assert_eq!(defaults.helper_max_request_body_mib, 512);
+    assert_eq!(defaults.helper_max_request_body_bytes(), 512 * 1024 * 1024);
 
     let raw = serde_json::to_value(&defaults).unwrap();
-    assert_eq!(raw["helperMaxRequestBodyMib"], json!(128));
+    assert_eq!(raw["helperMaxRequestBodyMib"], json!(512));
 
     // 旧 settings.json 没有该键时必须补默认值，而不是落成 0 或报错。
     let settings: BackendSettings = serde_json::from_value(json!({
@@ -23,9 +23,33 @@ fn helper_body_limit_defaults_to_128_mib_for_old_settings() {
         "codexAppThreadIdBadge": true,
     }))
     .unwrap();
-    assert_eq!(settings.helper_max_request_body_mib, 128);
-    assert_eq!(settings.helper_max_request_body_bytes(), 128 * 1024 * 1024);
+    assert_eq!(settings.helper_max_request_body_mib, 512);
+    assert_eq!(settings.helper_max_request_body_bytes(), 512 * 1024 * 1024);
     assert!(settings.codex_app_thread_id_badge);
+}
+
+#[test]
+fn legacy_default_128_mib_is_upgraded_once_and_later_choices_stick() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("settings.json");
+    let store = SettingsStore::new(path.clone());
+    // 旧版本写下的设置：当时的默认 128，没有迁移标记。
+    let mut raw = serde_json::to_value(BackendSettings::default()).unwrap();
+    raw["helperMaxRequestBodyMib"] = json!(128);
+    raw.as_object_mut().unwrap().remove("helperMaxRequestBodyMibMigrated");
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let loaded = store.load().unwrap();
+    assert_eq!(loaded.helper_max_request_body_mib, 512);
+    store.save(&loaded).unwrap();
+
+    // 迁移之后用户再手动选 128：保留，不再被改回 512。
+    store.update(json!({"helperMaxRequestBodyMib": 128})).unwrap();
+    assert_eq!(store.load().unwrap().helper_max_request_body_mib, 128);
+
+    // 旧版本里用户自己改过的值（不是旧默认）不动。
+    raw["helperMaxRequestBodyMib"] = json!(256);
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert_eq!(store.load().unwrap().helper_max_request_body_mib, 256);
 }
 
 #[test]

@@ -90,7 +90,15 @@
 
 `dist/local-build/Codex++.app` 丢失时，从 `/Applications/Codex++.app` 复制一份，补 `LSEnvironment`
 （`CODEX_PLUS_STATE_DIR=<仓库>/dist/local-build/state`、`CODEX_PLUS_MANAGER_GUARD_PORT=63122`、
-`CODEX_PLUS_LAUNCHER_GUARD_PORT=63123`）后按上面流程使用。
+`CODEX_PLUS_LAUNCHER_GUARD_PORT=63123`、`CODEX_PLUS_PROTOCOL_PROXY_PORT=57421`）后按上面流程使用。
+
+开发实例必须用独立的网关端口（`CODEX_PLUS_PROTOCOL_PROXY_PORT=57421`）：它和发行版的状态目录不同、网关 token 不同，
+却共用 `~/.codex`。同用默认端口 57321 时，谁占着端口谁就用自己的 token 校验，另一个写进 Codex 的 token 会一直 401。
+两个实例最后启动 / 接入的那个接管 Codex；关掉它后，重启另一个实例即可自动接回。
+
+开发实例要和发行版一眼区分：`relaunch-local.mjs` 每次重装都会把固定 bundle 标成开发版——显示名「Codex++ DEV」、
+图标叠橙色 DEV 角标（`scripts/dev-badge-icon.swift`）、`LSEnvironment` 写 `CODEX_PLUS_DEV_BUILD=1`（窗口标题和侧栏版本号加 DEV）
+及独立端口。只改显示名和图标，bundle id 与目录名保持不变。
 
 不要在只跑完测试就交付；构建启动属于交付的一部分。
 
