@@ -135,6 +135,9 @@ fn managed_responses_copy_external_catalogs_for_both_identities() {
     let original_bytes = serde_json::to_vec_pretty(&original).unwrap();
     let mut expected = original.clone();
     expected["models"][0]["use_responses_lite"] = json!(false);
+    // 部分 Codex 版本的必填字段，外部目录里没有时补上（#3342）。
+    expected["models"][0]["supports_reasoning_summaries"] = json!(false);
+    expected["models"][0]["experimental_supported_tools"] = json!([]);
     for mode in API_MODES {
         for identity in ["custom", "openai"] {
             for (path_name, apply) in APPLY_PATHS {
@@ -199,7 +202,7 @@ fn explicit_lite_metadata_still_overrides_managed_defaults() {
 
 #[test]
 fn native_legacy_and_aggregate_catalogs_follow_effective_upstream_capability() {
-    for (_, apply) in APPLY_PATHS {
+    for (path_name, apply) in APPLY_PATHS {
         for (mode, identity, expected_lite) in [
             (RelayMode::Official, "openai", false),
             (RelayMode::Official, "custom", false),
@@ -210,6 +213,13 @@ fn native_legacy_and_aggregate_catalogs_follow_effective_upstream_capability() {
             let mut profile = profile(mode, identity);
             profile.official_mix_api_key = false;
             std::fs::write(temp.path().join("auth.json"), OFFICIAL_AUTH).unwrap();
+            if mode == RelayMode::Official && path_name == "switch" {
+                // 切回纯官登时清理旧中转，普通模型名交回原生。底层 files/config
+                // 入口仍按传入的中转表生成目录，继续验证其 Lite 行为。
+                apply(temp.path(), &profile, "").unwrap();
+                assert!(config(temp.path()).get("model_catalog_json").is_none());
+                profile.model_windows = json!({"gpt-5.6-sol":"200K"}).to_string();
+            }
             apply(temp.path(), &profile, "").unwrap();
             for model in catalog(temp.path())["models"].as_array().unwrap() {
                 assert_eq!(model["use_responses_lite"], expected_lite);
@@ -375,5 +385,41 @@ fn api_to_official_roundtrip_removes_managed_catalog_pointer() {
         let auth: Value =
             serde_json::from_slice(&std::fs::read(temp.path().join("auth.json")).unwrap()).unwrap();
         assert_eq!(auth, serde_json::from_str::<Value>(OFFICIAL_AUTH).unwrap());
+    }
+}
+
+#[test]
+fn unmatched_relay_models_do_not_get_official_only_catalog_fields() {
+    // #3193：未命中官方条目的中转模型（gpt-6.1-sol-relay）回退家族模板时，
+    // 不能把 gpt-6.1-sol 的 tool_mode=code_mode_only 带进生成目录。
+    let _lock = crate::common::global_state_lock();
+    for mode in API_MODES {
+        for (path_name, apply) in APPLY_PATHS {
+            let temp = tempfile::tempdir().unwrap();
+            let mut profile = profile(mode, "custom");
+            profile.model = "gpt-6.1-sol-relay".to_string();
+            // 带窗口后缀才会落受管 catalog（与报告者的配置一致）。
+            profile.model_list = "gpt-6.1-sol-relay[1M],gpt-5.6-sol-relay[1M]".to_string();
+            std::fs::write(temp.path().join("auth.json"), &profile.auth_contents).unwrap();
+            apply(temp.path(), &profile, "").unwrap();
+            let catalog = catalog(temp.path());
+            for slug in ["gpt-6.1-sol-relay", "gpt-5.6-sol-relay"] {
+                let model = catalog["models"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|model| model["slug"] == slug)
+                    .unwrap_or_else(|| panic!("{mode:?}, {path_name}: catalog 缺少 {slug}"));
+                assert!(
+                    model.get("tool_mode").is_none_or(Value::is_null),
+                    "{mode:?}, {path_name}, {slug} 不应带 tool_mode"
+                );
+                assert!(
+                    model.get("prefer_websockets").is_none_or(Value::is_null),
+                    "{mode:?}, {path_name}, {slug} 不应带 prefer_websockets"
+                );
+                assert_eq!(model["use_responses_lite"], false, "{mode:?}, {path_name}, {slug}");
+            }
+        }
     }
 }

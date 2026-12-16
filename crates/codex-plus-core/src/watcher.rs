@@ -11,8 +11,98 @@ mod windows_main_stop;
 #[cfg(windows)]
 pub use windows_main_stop::{
     stop_windows_main_codex_processes_and_wait,
+    stop_windows_main_codex_processes_excluding_and_wait,
     stop_windows_main_codex_processes_with_args_and_wait,
 };
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessSnapshotEntry {
+    pub process_id: u32,
+    pub executable: String,
+}
+
+/// 独立于桌面实例探测：保留 CLI 和边车，快照不完整时返回错误。
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub fn checked_process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
+    #[cfg(windows)]
+    let entries = crate::windows_integration::checked_process_snapshot()?;
+    #[cfg(target_os = "linux")]
+    check_linux_proc_visibility(&std::fs::read_to_string("/proc/self/mountinfo")?)?;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let entries = {
+        let output = Command::new("/bin/ps")
+            .args(["-ww", "-axo", "pid=,comm="])
+            .env_clear()
+            .env("LC_ALL", "C")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success() && output.stderr.is_empty(),
+            "ps did not return a complete process snapshot: {}",
+            output.status
+        );
+        let text = std::str::from_utf8(&output.stdout)?;
+        text.lines()
+            .map(|line| {
+                let (pid, executable) = line
+                    .trim_start()
+                    .split_once(char::is_whitespace)
+                    .ok_or_else(|| anyhow::anyhow!("invalid process snapshot row"))?;
+                Ok((pid.parse()?, executable.trim().to_owned()))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?
+    };
+
+    anyhow::ensure!(
+        entries.iter().any(|(pid, _)| *pid == std::process::id())
+            && entries.iter().all(|(_, name)| !name.is_empty()),
+        "incomplete process snapshot"
+    );
+    Ok(entries
+        .into_iter()
+        .map(|(process_id, executable)| ProcessSnapshotEntry {
+            process_id,
+            executable,
+        })
+        .collect())
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+pub fn checked_process_snapshot() -> anyhow::Result<Vec<ProcessSnapshotEntry>> {
+    anyhow::bail!("process snapshots are unsupported on this platform")
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_linux_proc_visibility(mounts: &str) -> anyhow::Result<()> {
+    // ps can exit successfully on hidepid while omitting other users' processes.
+    let mut proc_mounts = 0;
+    for line in mounts.lines() {
+        let (mount, filesystem) = line
+            .split_once(" - ")
+            .ok_or_else(|| anyhow::anyhow!("invalid mountinfo row"))?;
+        let mut fields = mount.split_whitespace().skip(3);
+        let root = fields.next();
+        if fields.next() != Some("/proc") {
+            continue;
+        }
+        let mut filesystem = filesystem.split_whitespace();
+        anyhow::ensure!(
+            root == Some("/") && filesystem.next() == Some("proc"),
+            "unverified proc mount"
+        );
+        let options = filesystem
+            .nth(1)
+            .ok_or_else(|| anyhow::anyhow!("missing proc mount options"))?;
+        anyhow::ensure!(
+            options.split(',').all(|opt| opt
+                .strip_prefix("hidepid=")
+                .is_none_or(|mode| matches!(mode, "0" | "off"))),
+            "proc mount hides processes"
+        );
+        proc_mounts += 1;
+    }
+    anyhow::ensure!(proc_mounts == 1, "ambiguous or missing proc mount");
+    Ok(())
+}
 
 pub const WATCHER_INTERVAL_SECONDS: f64 = 3.0;
 pub const CDP_PROBE_TIMEOUT_SECONDS: f64 = 0.5;
@@ -272,7 +362,7 @@ fn xml_escape(value: &str) -> String {
 
 #[cfg(target_os = "macos")]
 fn macos_launch_agent_path() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| macos_launch_agent_path_at(dirs.home_dir()))
+    crate::user_dirs::BaseDirs::new().map(|dirs| macos_launch_agent_path_at(dirs.home_dir()))
 }
 
 pub fn watcher_is_installed() -> bool {
@@ -303,7 +393,7 @@ pub fn watcher_is_installed() -> bool {
 }
 
 pub fn linux_autostart_path() -> Option<PathBuf> {
-    directories::BaseDirs::new().map(|dirs| {
+    crate::user_dirs::BaseDirs::new().map(|dirs| {
         dirs.config_dir().join("autostart").join("codex-plus-plus.desktop")
     })
 }
@@ -743,6 +833,8 @@ pub struct MacosDesktopProcess {
     /// 主可执行文件的绝对路径。
     pub executable: String,
     pub bundle_identifier: Option<String>,
+    /// 启动参数里带了 `--remote-debugging-port`（不论哪个端口）。
+    pub has_debug_port: bool,
 }
 
 /// 从 `ps -axo pid=,uid=,lstart=,args=` 的快照里挑出官方 App 主进程。
@@ -802,6 +894,7 @@ pub fn macos_desktop_main_processes_from_snapshot<'a>(
             lstart: process.lstart,
             executable: executable.to_string(),
             bundle_identifier: bundle_identifier(&app_dir),
+            has_debug_port: process.args.contains("--remote-debugging-port"),
         });
     }
     processes.sort_by_key(|process| process.pid);
@@ -861,6 +954,8 @@ pub struct LinuxDesktopProcess {
     pub pid: u32,
     pub lstart: String,
     pub executable: String,
+    /// 启动参数里带了调试端口（不论哪个端口）。
+    pub has_debug_port: bool,
 }
 
 /// 判定参数列表中是否包含合法的 Chrome / Electron 调试端口参数。
@@ -1107,6 +1202,7 @@ pub fn find_linux_codex_desktop_main_processes(
             pid,
             lstart,
             executable,
+            has_debug_port: has_linux_codex_debug_flag(&argv, None),
         });
     }
 
@@ -1153,6 +1249,7 @@ mod desktop_main_process_tests {
             processes[0].executable,
             "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"
         );
+        assert!(processes[0].has_debug_port);
     }
 
     /// renderer / gpu / utility 在 `Contents/Frameworks/.../Helpers/` 下；包内
@@ -1276,7 +1373,7 @@ pub fn install_watcher(launcher_path: &Path, _debug_port: u16) -> anyhow::Result
     if !launcher_path.is_file() {
         anyhow::bail!("找不到 Codex++ 可执行文件：{}", launcher_path.display());
     }
-    let home = directories::BaseDirs::new()
+    let home = crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
         .ok_or_else(|| anyhow::anyhow!("无法定位当前用户主目录"))?;
     write_macos_launch_agent_at(&home, launcher_path)?;
@@ -1301,7 +1398,7 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
 
 #[cfg(target_os = "macos")]
 pub fn uninstall_watcher() -> anyhow::Result<()> {
-    let Some(home) = directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {
+    let Some(home) = crate::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()) else {
         return Ok(());
     };
     remove_macos_launch_agent_at(&home)?;
@@ -1325,10 +1422,9 @@ pub fn uninstall_watcher() -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn find_codex_processes() -> Vec<u32> {
-    let processes: Vec<_> = crate::windows_integration::enumerate_processes()
-        .into_iter()
-        .filter(|process| crate::app_paths::is_supported_app_executable_name(&process.exe_file))
-        .collect();
+    let processes = crate::windows_integration::enumerate_processes_matching(
+        crate::app_paths::is_supported_app_executable_name,
+    );
     find_codex_processes_from_snapshot(&processes)
 }
 

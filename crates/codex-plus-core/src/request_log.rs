@@ -1,24 +1,170 @@
 //! 请求日志：按请求记录代理转发的状态、模型、重试、token 用量与缓存命中。
 //!
-//! 存储为 `<state dir>/request-log.jsonl`，只保留最近的若干条（追加时按大小裁剪），
+//! 存储为 `<state dir>/request-log.jsonl`；证据采集开启时，提交后再按大小裁剪。
 //! 管理器「请求日志」页通过 Tauri 命令读取。日志里不保存提示词/回复正文，
 //! 只保存模型名、token 计数和错误摘要，避免把会话内容写进明文日志。
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::VecDeque;
+#[path = "request_log_context.rs"]
+mod context;
+pub use context::RequestContextSummary;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const REQUEST_LOG_FILE: &str = "request-log.jsonl";
 pub const FINAL_RESPONSE_EVIDENCE_V1: &str = "final-response-v1";
+pub const FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1: &str = "final-response-supplier-v1";
 /// 日志文件达到该大小后裁剪到约一半，避免无限增长。
 const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
 const KEEP_LOG_BYTES: u64 = 1024 * 1024;
+// 采集库长时间不可写时的应急暂存，不是正常轮转或单次请求的限制。
+const MAX_CAPTURE_LOG_BYTES: u64 = 128 * 1024 * 1024;
 
 static ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static LOG_PATH_OVERRIDE: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
+#[derive(Default, Deserialize, Serialize)]
+struct CapturePositions {
+    generation: u64,
+    identity: Option<(u64, u64)>,
+    committed: BTreeMap<u64, u64>,
+}
+
+impl CapturePositions {
+    fn load(path: &Path) -> std::io::Result<Self> {
+        let data = match std::fs::read(path.with_added_extension("captures")) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => return Err(error),
+        };
+        let mut state: Self = serde_json::from_slice(&data)?;
+        // 每个槽位由采集器持锁到退出。进程异常退出后可重新取得锁，旧进度即失效。
+        for id in state.committed.keys().copied().collect::<Vec<_>>() {
+            let lease = open_log_lock(path, &format!("capture-{id}"))?;
+            match fs2::FileExt::try_lock_exclusive(&lease) {
+                Ok(()) => { state.committed.remove(&id); }
+                Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(state)
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        crate::settings::atomic_write(&path.with_added_extension("captures"), &serde_json::to_vec(self)?)
+            .map_err(std::io::Error::other)
+    }
+
+    fn invalidate(&mut self, path: &Path) -> std::io::Result<()> {
+        self.generation += 1;
+        for offset in self.committed.values_mut() {
+            *offset = 0;
+        }
+        self.save(path)
+    }
+}
+
+fn open_log_lock(path: &Path, suffix: &str) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(path.with_added_extension(suffix))
+}
+
+// 锁文件独立于会被原子替换的日志。固定先取进程内锁，再取路径锁。
+#[doc(hidden)]
+pub fn lock_request_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = open_log_lock(path, "lock")?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+static REQUEST_LOG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[doc(hidden)]
+pub fn lock_request_log() -> std::io::Result<std::sync::MutexGuard<'static, ()>> {
+    REQUEST_LOG_WRITE_LOCK
+        .lock()
+        .map_err(|_| std::io::Error::other("request log lock poisoned"))
+}
+
+/// 采集器负责在证据提交后裁剪日志；轮转不能抢在采集器之前。
+#[doc(hidden)]
+pub struct RequestLogCapture {
+    path: PathBuf,
+    id: u64,
+    _lease: std::fs::File,
+}
+
+impl RequestLogCapture {
+    pub fn new(path: PathBuf) -> std::io::Result<Self> {
+        let _guard = lock_request_log()?;
+        let _lock = lock_request_log_file(&path)?;
+        let mut positions = CapturePositions::load(&path)?;
+        let id = (0..).find(|id| !positions.committed.contains_key(id)).unwrap();
+        let lease = open_log_lock(&path, &format!("capture-{id}"))?;
+        fs2::FileExt::try_lock_exclusive(&lease)?;
+        positions.committed.insert(id, 0);
+        positions.save(&path)?;
+        Ok(Self { path, id, _lease: lease })
+    }
+
+    /// SQLite 提交后才更新可回收位置，按所有采集器已保存的前缀裁剪。
+    pub fn commit(&self, snapshot: &RequestLogSnapshot) -> std::io::Result<bool> {
+        use crate::codex_sqlite::opened_file_identity;
+        use std::io::{Read, Seek, SeekFrom};
+
+        let _guard = lock_request_log()?;
+        let _lock = lock_request_log_file(&self.path)?;
+        let mut positions = CapturePositions::load(&self.path)?;
+        if positions.generation != snapshot.generation {
+            return Ok(true);
+        }
+        let mut file = match std::fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error),
+        };
+        let len = file.metadata()?.len();
+        if len < snapshot.len || opened_file_identity(&file)? != snapshot.identity {
+            return Ok(true);
+        }
+        file.seek(SeekFrom::Start(snapshot.len - snapshot.anchor.len() as u64))?;
+        let mut anchor = vec![0; snapshot.anchor.len()];
+        file.read_exact(&mut anchor)?;
+        if anchor != snapshot.anchor {
+            return Ok(true);
+        }
+        // 同一路径可能已被外部轮转；旧文件的提交位置不能用于新文件。
+        if positions.identity != Some(snapshot.identity) {
+            positions.identity = Some(snapshot.identity);
+            for offset in positions.committed.values_mut() {
+                *offset = 0;
+            }
+        }
+        let offset = positions.committed.get_mut(&self.id)
+            .ok_or_else(|| std::io::Error::other("missing request log capture lease"))?;
+        *offset = (*offset).max(snapshot.len);
+        let committed = *positions.committed.values().min().expect("registered request log capture");
+        if committed > MAX_LOG_BYTES {
+            let mut start = committed.min(len.saturating_sub(KEEP_LOG_BYTES));
+            if len == snapshot.len {
+                start = start.min(len - snapshot.anchor.len() as u64);
+            }
+            if start > 0 {
+                positions.invalidate(&self.path)?;
+                trim_request_log(&self.path, file, start, None)?;
+            }
+        } else if snapshot.len > MAX_LOG_BYTES {
+            positions.save(&self.path)?;
+        }
+        // 若首批还在等其他采集器，不要每 250 ms 重放相同的 16 MiB。
+        Ok(len > snapshot.read_len && (snapshot.len <= MAX_LOG_BYTES || committed > MAX_LOG_BYTES))
+    }
+}
 
 /// 一次上游请求的 token 用量。
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -28,14 +174,21 @@ pub struct RequestUsage {
     pub output_tokens: u64,
     #[serde(default)]
     pub cached_tokens: u64,
+    /// 缓存数是否由上游显式提供；旧日志和缺失字段不能当作精确零值。
+    #[serde(default)]
+    pub cached_tokens_known: bool,
     #[serde(default)]
     pub reasoning_tokens: u64,
+    /// 上游实际返回的服务档位（如 `priority` / `default` / `flex`，#3065）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
 }
 
 impl RequestUsage {
     /// 缓存命中率（cached / input），没有输入 token 时为 None。
     pub fn cache_hit_ratio(&self) -> Option<f64> {
-        (self.input_tokens > 0).then(|| self.cached_tokens as f64 / self.input_tokens as f64)
+        (self.cached_tokens_known && self.input_tokens > 0)
+            .then(|| self.cached_tokens as f64 / self.input_tokens as f64)
     }
 }
 
@@ -77,11 +230,51 @@ pub struct RequestTrace {
     /// 上游第一段输出到达的 unix 毫秒时间（用于计算首字耗时）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_output_at_ms: Option<u64>,
+    /// 成功那次上游请求真正发出的 unix 毫秒时间：首字耗时里转发前的排队/重试可据此单独统计（#3267）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_started_at_ms: Option<u64>,
     #[serde(default)]
     pub retry_reasons: Vec<String>,
     /// 每次自动重试前的失败尝试摘要。
     #[serde(default)]
     pub attempt_details: Vec<RequestAttemptDetail>,
+}
+
+/// 仅保留固定用途，不把原始任务元数据或历史消息写入日志。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RequestPurpose {
+    MemoryExtract,
+    MemoryConsolidation,
+    ThreadTitle,
+}
+
+pub(crate) fn request_purpose(request: &Value) -> Option<RequestPurpose> {
+    use RequestPurpose::*;
+    match request.get("model").and_then(Value::as_str).map(str::trim) {
+        Some(crate::aggregate_catalog::CODEX_MEMORY_EXTRACT_MODEL) => return Some(MemoryExtract),
+        Some(crate::aggregate_catalog::CODEX_MEMORY_CONSOLIDATION_MODEL) => return Some(MemoryConsolidation),
+        _ => {}
+    }
+    let metadata = request.get("client_metadata")?;
+    let nested = metadata.get("x-codex-turn-metadata");
+    let parsed = nested.and_then(Value::as_str).and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let mut purpose = None;
+    for source in [Some(metadata), parsed.as_ref().or(nested)].into_iter().flatten() {
+        for key in ["turn_trigger", "thread_source", "task_type"] {
+            let candidate = match source.get(key).and_then(Value::as_str).map(str::trim) {
+                Some("memory_stage1" | "memory_extract") => MemoryExtract,
+                Some("memory_stage2" | "memory_consolidation") => MemoryConsolidation,
+                Some("thread_title") => ThreadTitle,
+                _ => continue,
+            };
+            if purpose.is_some_and(|previous| previous != candidate) {
+                return None;
+            }
+            purpose = Some(candidate);
+        }
+    }
+    purpose
 }
 
 /// 管理器「请求日志」页展示的一条记录。
@@ -118,6 +311,9 @@ pub struct RequestLogEntry {
     /// 首字耗时（从请求开始到第一段上游输出），毫秒。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_token_ms: Option<u64>,
+    /// 成功那次上游请求真正发出的 unix 毫秒时间：首字耗时 - (它 - started_at_ms) 即上游真实首字（#3267）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_started_at_ms: Option<u64>,
     /// 请求进行中按流式 delta 粗估的输出 token，完成后清空并写入准确 usage。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_output_tokens: Option<u64>,
@@ -131,12 +327,22 @@ pub struct RequestLogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<RequestUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<RequestPurpose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_summary: Option<RequestContextSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<crate::gateway::activity::RouteRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_hit_ratio: Option<f64>,
-    /// `final-response-v1`：内置原生 Responses 链路已写出完整成功响应，
+    /// `final-response-v1`：内置 Responses 或 Chat 转换链路已写出完整成功响应，
     /// input/output/cached 均显式存在，路由与模型绑定最后一次 middleware 后发送。
-    /// 未验证的响应改写、转换/压缩链路不发此标记；不证明失败尝试的计费。
+    /// `final-response-supplier-v1`：同样已送达且响应 ID、路由与模型明确，但缓存计数未知。
+    /// 未验证的响应改写、压缩链路不发此标记；不证明失败尝试的计费。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_response_evidence: Option<String>,
+    /// 已校验并送达客户端的最终响应 ID，不是本地请求日志的 id。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_response_id: Option<String>,
     /// 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的旧记录为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
@@ -206,31 +412,131 @@ fn live_requests() -> &'static std::sync::Mutex<std::collections::BTreeMap<Strin
     LIVE.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
 }
 
+fn live_cancels() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>,
+> {
+    static CANCELS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    > = std::sync::OnceLock::new();
+    CANCELS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 在请求日志里手动取消一条进行中的请求（#3250）。
+/// 触发其取消通道后，正在等待上游连接或流式接收的任务会立即中断并释放连接。
+pub fn cancel_live_request(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let sender = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(trimmed)
+        .cloned();
+    let Some(sender) = sender else {
+        return false;
+    };
+    // 用 send_replace 保证即使此刻尚未有 wait_cancelled 订阅者，取消状态也会立即生效。
+    sender.send_replace(true);
+    update_running_phase(trimmed, "cancelling");
+    true
+}
+
+/// 等待指定进行中请求被手动取消；若不存在或未传 id 则永不返回。
+pub async fn wait_cancelled(id: Option<&str>) {
+    let Some(id) = id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return std::future::pending().await;
+    };
+    let rx = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(id)
+        .map(tokio::sync::watch::Sender::subscribe);
+    let Some(mut rx) = rx else {
+        return std::future::pending().await;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending().await
+}
+
 /// 请求开始：先登记到内存里的进行中列表，管理器即可显示「运行中」并计时。
 pub fn start_request(entry: &RequestLogEntry) {
     let mut live = live_requests()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cancels = live_cancels()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     live.insert(entry.id.clone(), entry.clone());
-    // 防止异常退出前请求堆积；只保留最近的 64 条进行中记录。
-    while live.len() > 64 {
-        if let Some(oldest) = live.keys().next().cloned() {
-            live.remove(&oldest);
-        } else {
-            break;
-        }
+    cancels
+        .entry(entry.id.clone())
+        .or_insert_with(|| tokio::sync::watch::channel(false).0);
+}
+
+pub(crate) fn record_running_route(id: &str, route: crate::gateway::activity::RouteRecord) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.route = Some(route);
+    }
+}
+
+pub(crate) fn update_running_context(id: &str, body: &Value) {
+    let summary = RequestContextSummary::from_responses(body);
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.context_summary = summary;
     }
 }
 
 /// 请求结束：从进行中列表移除并写入 JSONL。
 pub fn finish_request(entry: &RequestLogEntry) {
-    if let Ok(mut live) = live_requests().lock() {
-        live.remove(&entry.id);
+    // 网关按响应头记了成功的流：这里拿到最终结果，半途断流补记 Key 失败（#3563）。
+    crate::gateway::pipeline::settle_stream(
+        &entry.id,
+        entry.success,
+        entry.stream_outcome.as_deref(),
+    );
+    let recorded = live_requests().lock().ok().and_then(|mut live| live.remove(&entry.id));
+    if let Ok(mut cancels) = live_cancels().lock() {
+        cancels.remove(&entry.id);
     }
-    let _ = append_request_log(entry);
+    let logged = recorded.map(|recorded| {
+        let mut logged = entry.clone();
+        logged.context_summary = logged.context_summary.or(recorded.context_summary);
+        logged.route = logged.route.or(recorded.route);
+        logged.first_token_ms = logged.first_token_ms.or(recorded.first_token_ms);
+        if logged.relay_id.is_empty() {
+            logged.relay_id = recorded.relay_id;
+            logged.relay_name = recorded.relay_name;
+            logged.upstream_model = recorded.upstream_model;
+            logged.wire_api = recorded.wire_api;
+        }
+        logged
+    });
+    let logged = logged.as_ref().unwrap_or(entry);
+    if let Err(error) = append_request_log(logged)
+        && let Err(diagnostic_error) = crate::diagnostic_log::append_diagnostic_log(
+            "request_log.write_or_trim_failed",
+            serde_json::json!({ "error": error.to_string() }),
+        )
+    {
+        eprintln!(
+            "request log write or trim failed: {error}; diagnostic log failed: {diagnostic_error}"
+        );
+    }
     // 单元测试里默认路径指向真实用户状态目录，同样不写。
     if !(cfg!(test) && log_path_override().is_none()) {
-        crate::gateway::usage::record_entry(entry);
+        crate::gateway::usage::record_entry(logged);
+        crate::gateway::otlp::enqueue_request_log(logged, None);
     }
 }
 
@@ -248,6 +554,8 @@ pub fn update_running(entry: &RequestLogEntry) {
         if current.first_token_ms.is_some() {
             updated.phase = current.phase.clone();
         }
+        updated.route = current.route.take().or(updated.route);
+        updated.context_summary = current.context_summary.take().or(updated.context_summary);
         *current = updated;
     }
 }
@@ -363,33 +671,130 @@ pub fn append_request_log(entry: &RequestLogEntry) -> std::io::Result<()> {
 }
 
 pub fn append_request_log_at(path: &Path, entry: &RequestLogEntry) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PhysicalEntry<'a> {
+        #[serde(flatten)]
+        entry: &'a RequestLogEntry,
+        appended_at_ms: u64,
     }
-    let line = serde_json::to_string(entry)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    let guard = lock_request_log()?;
+    let lock = lock_request_log_file(path)?;
+    // 完成时间取在锁外；只有这里的时间才能界定被轮转的物理前缀。
+    let mut line = serde_json::to_vec(&PhysicalEntry {
+        entry,
+        appended_at_ms: crate::launcher::current_time_ms(),
+    })
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    line.push(b'\n');
     let mut file = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(path)?;
-    writeln!(file, "{line}")?;
+    // 上次写入若在换行前中断，不让残行吞掉这次完整的请求。
+    if file.metadata()?.len() != 0 {
+        file.seek(SeekFrom::End(-1))?;
+        let mut last = [0];
+        file.read_exact(&mut last)?;
+        if last != [b'\n'] {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.write_all(&line)?;
+    let len = file.metadata()?.len();
     drop(file);
-    if std::fs::metadata(path).map(|meta| meta.len() > MAX_LOG_BYTES).unwrap_or(false) {
-        trim_request_log_to_tail(path, KEEP_LOG_BYTES)?;
+    let last_line_start = len.saturating_sub(line.len() as u64);
+    if len > MAX_LOG_BYTES && last_line_start > 0 {
+        let mut positions = CapturePositions::load(path)?;
+        if positions.committed.is_empty() {
+            let start = (len - KEEP_LOG_BYTES).min(last_line_start);
+            trim_request_log(path, std::fs::File::open(path)?, start, None)?;
+        } else if len > MAX_CAPTURE_LOG_BYTES {
+            let start = (len - MAX_CAPTURE_LOG_BYTES / 2).min(last_line_start);
+            let gap = crate::launcher::current_time_ms();
+            let file = std::fs::File::open(path)?;
+            // 文件头保留缺口标记，采集器下次不能按完整覆盖确认这段证据。
+            positions.invalidate(path)?;
+            let removed = trim_request_log(path, file, start, Some(gap))?;
+            drop(lock);
+            drop(guard);
+            if let Err(error) = crate::diagnostic_log::append_diagnostic_log(
+                "request_log.capture_overflow",
+                serde_json::json!({ "gapBeforeMs": gap, "removedBytes": removed }),
+            ) {
+                eprintln!("request evidence buffer overflowed; diagnostic log failed: {error}");
+            }
+        }
     }
     Ok(())
 }
 
-fn trim_request_log_to_tail(path: &Path, keep_bytes: u64) -> std::io::Result<()> {
-    let contents = std::fs::read(path)?;
-    let keep_from = contents.len().saturating_sub(keep_bytes as usize);
-    let start = contents[keep_from..]
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map(|offset| keep_from + offset + 1)
-        .unwrap_or(keep_from);
-    std::fs::write(path, &contents[start..])
+/// 采集快照只保留文件身份、边界和末行，不在 SQLite 提交期间持有文件。
+#[doc(hidden)]
+pub struct RequestLogSnapshot {
+    identity: (u64, u64),
+    generation: u64,
+    read_len: u64,
+    len: u64,
+    anchor: Vec<u8>,
+}
+
+impl RequestLogSnapshot {
+    pub fn new(
+        path: &Path,
+        _lock: &std::fs::File,
+        file: &std::fs::File,
+        contents: &[u8],
+    ) -> std::io::Result<Option<Self>> {
+        let Some(end) = contents.iter().rposition(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        let start = contents[..end]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .map_or(0, |position| position + 1);
+        Ok(Some(Self {
+            identity: crate::codex_sqlite::opened_file_identity(file)?,
+            generation: CapturePositions::load(path)?.generation,
+            read_len: contents.len() as u64,
+            len: end as u64 + 1,
+            anchor: contents[start..=end].to_vec(),
+        }))
+    }
+}
+
+fn trim_request_log(
+    path: &Path,
+    mut file: std::fs::File,
+    start: u64,
+    gap: Option<u64>,
+) -> std::io::Result<u64> {
+    use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
+
+    file.seek(SeekFrom::Start(start - 1))?;
+    let mut reader = BufReader::new(file);
+    let removed = start - 1 + reader.skip_until(b'\n')? as u64;
+    crate::settings::atomic_write_stream(
+        path,
+        move |output| {
+            if let Some(gap) = gap {
+                writeln!(output, "{}", serde_json::json!({ "captureGapBeforeMs": gap }))?;
+            }
+            std::io::copy(&mut reader, output)?;
+            #[cfg(test)]
+            if std::env::var_os("CPP_LOG_ROTATION_CHILD").as_deref() == Some(path.as_os_str()) {
+                std::fs::write(path.with_added_extension("copied"), [])?;
+                tests::wait_for(&path.with_added_extension("contended"));
+            }
+            Ok(())
+        },
+        true,
+    )
+    .map_err(std::io::Error::other)?;
+    Ok(removed)
 }
 
 /// 读取最近 `limit` 条请求日志（含正在进行的请求），按开始时间倒序返回。
@@ -406,8 +811,12 @@ pub fn read_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogEntry>> 
 pub struct RequestLogFilter {
     /// 只要这个时间之后开始的请求。
     pub since_ms: Option<u64>,
+    /// 不含此刻及之后开始的请求。
+    pub until_ms: Option<u64>,
     pub agent: Option<String>,
     pub relay_id: Option<String>,
+    /// 只要没有供应商归属（`relay_id` 为空）的请求：对应用量统计「按供应商」里的「未知」行，和不筛供应商是两回事。
+    pub relay_unknown: bool,
     /// 按用量统计的模型名（[`RequestLogEntry::usage_model`]）筛，忽略大小写。
     pub model: Option<String>,
 }
@@ -420,8 +829,10 @@ impl RequestLogFilter {
             entry.timestamp_ms
         };
         self.since_ms.is_none_or(|since| started >= since)
+            && self.until_ms.is_none_or(|until| started < until)
             && self.agent.as_deref().is_none_or(|agent| entry.agent_id() == agent)
             && self.relay_id.as_deref().is_none_or(|relay| entry.relay_id == relay)
+            && (!self.relay_unknown || entry.relay_id.trim().is_empty())
             && self
                 .model
                 .as_deref()
@@ -438,6 +849,26 @@ pub struct RequestLogPage {
     pub more: bool,
     /// 日志文件里最早一条的开始时间：日志按大小滚动，更早的请求只留在用量统计里。
     pub oldest_ms: Option<u64>,
+    /// 文件里最后一条记录的位置，下一轮拿它增量读；空文件时没有。
+    pub cursor: Option<RequestLogCursor>,
+}
+
+/// 增量读请求日志的游标：文件里最后读到的那一行的起始字节和它的请求 id。
+/// 下次从这一行读起，先核对还是不是同一条记录——日志被清空或按大小裁剪后对不上，就整页重读。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestLogCursor {
+    pub offset: u64,
+    pub id: String,
+}
+
+/// 游标之后新写入的请求日志（已按条件筛过）。
+#[derive(Clone, Debug, Default)]
+pub struct RequestLogDelta {
+    /// 新完成的请求 + 现在仍在进行的请求，按开始时间倒序。
+    pub entries: Vec<RequestLogEntry>,
+    /// 新的游标；没有新记录时和传入的相同。
+    pub cursor: RequestLogCursor,
 }
 
 /// 读取符合条件的最近 `limit` 条请求日志（含正在进行的请求）。
@@ -458,24 +889,31 @@ pub fn read_request_log_page_at(
     limit: usize,
     filter: &RequestLogFilter,
 ) -> std::io::Result<RequestLogPage> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match {
+        let _guard = lock_request_log()?;
+        std::fs::read(path)
+    } {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(RequestLogPage::default()),
         Err(error) => return Err(error),
     };
     let mut page = RequestLogPage::default();
     let mut entries = VecDeque::with_capacity(limit.min(1024));
-    for line in contents.lines() {
-        let line = line.trim();
+    let mut offset = 0u64;
+    for raw in contents.split_inclusive(|byte| *byte == b'\n') {
+        let start = offset;
+        offset += raw.len() as u64;
+        let line = raw.trim_ascii();
         if line.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<RequestLogEntry>(line) else {
+        let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line) else {
             continue;
         };
         if page.oldest_ms.is_none() {
             page.oldest_ms = Some(entry.started_at_ms.max(1));
         }
+        page.cursor = Some(RequestLogCursor { offset: start, id: entry.id.clone() });
         if !filter.matches(&entry) {
             continue;
         }
@@ -489,19 +927,87 @@ pub fn read_request_log_page_at(
     Ok(page)
 }
 
+/// 只读游标之后新写入的请求日志（含正在进行的请求），给请求日志页的自动刷新用：
+/// 不再每轮把整个日志读一遍、解析一遍。游标对不上时返回 `None`，调用方改为整页重读。
+pub fn read_request_logs_after(
+    filter: &RequestLogFilter,
+    cursor: &RequestLogCursor,
+) -> std::io::Result<Option<RequestLogDelta>> {
+    let Some(mut delta) = read_request_logs_after_at(&request_log_path(), filter, cursor)? else {
+        return Ok(None);
+    };
+    delta
+        .entries
+        .extend(running_requests().into_iter().filter(|entry| filter.matches(entry)));
+    delta.entries.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
+    Ok(Some(delta))
+}
+
+pub fn read_request_logs_after_at(
+    path: &Path,
+    filter: &RequestLogFilter,
+    cursor: &RequestLogCursor,
+) -> std::io::Result<Option<RequestLogDelta>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let guard = lock_request_log()?;
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if file.metadata()?.len() <= cursor.offset {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(cursor.offset))?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    drop(file);
+    drop(guard);
+    let mut chunks = bytes.split_inclusive(|byte| *byte == b'\n');
+    // 游标那一行必须还是同一条记录，否则日志被清空或裁剪过，偏移已经不作数。
+    let first = chunks.next().unwrap_or_default();
+    let first_offset = first.len() as u64;
+    match serde_json::from_slice::<RequestLogEntry>(first.trim_ascii()) {
+        Ok(entry) if entry.id == cursor.id => {}
+        _ => return Ok(None),
+    }
+    let mut delta = RequestLogDelta { entries: Vec::new(), cursor: cursor.clone() };
+    let mut offset = cursor.offset + first_offset;
+    for chunk in chunks {
+        let start = offset;
+        offset += chunk.len() as u64;
+        // 写入方整行加锁追加，这里仍只认带换行的完整行，半行留到下一轮。
+        if !chunk.ends_with(b"\n") {
+            break;
+        }
+        let line = chunk.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line) else {
+            continue;
+        };
+        delta.cursor = RequestLogCursor { offset: start, id: entry.id.clone() };
+        if filter.matches(&entry) {
+            delta.entries.push(entry);
+        }
+    }
+    delta.entries.reverse();
+    Ok(Some(delta))
+}
+
 pub fn read_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match {
+        let _guard = lock_request_log()?;
+        std::fs::read(path)
+    } {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
     let mut entries = VecDeque::with_capacity(limit.min(1024));
-    for line in contents.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<RequestLogEntry>(line) {
+    for line in contents.split(|byte| *byte == b'\n') {
+        if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line.trim_ascii()) {
             entries.push_back(entry);
             if entries.len() > limit {
                 entries.pop_front();
@@ -527,6 +1033,7 @@ pub fn read_recent_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogE
 /// 只读日志文件末尾一段；末尾凑不够 `limit` 条时退回整文件读取。
 pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
     use std::io::{Read, Seek, SeekFrom};
+    let guard = lock_request_log()?;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -536,19 +1043,16 @@ pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines = text.lines();
+    drop(file);
+    drop(guard);
+    let mut lines = bytes.split(|byte| *byte == b'\n');
     // 从文件中间开始读时，第一行多半被截断，丢掉。
     if start > 0 {
         lines.next();
     }
     let mut entries = VecDeque::with_capacity(limit.min(1024));
     for line in lines {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(entry) = serde_json::from_str::<RequestLogEntry>(line) {
+        if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line.trim_ascii()) {
             entries.push_back(entry);
             if entries.len() > limit {
                 entries.pop_front();
@@ -566,66 +1070,146 @@ pub fn clear_request_logs() -> std::io::Result<()> {
 }
 
 pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+    let _guard = lock_request_log()?;
+    let _lock = lock_request_log_file(path)?;
+    let mut positions = CapturePositions::load(path)?;
+    if !positions.committed.is_empty() {
+        positions.invalidate(path)?;
     }
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 
 /// 强证据不使用旧解析器的 cached=0 回退，也不把 HTTP 200 当作完成。
-pub(crate) fn final_response_usage(value: &Value) -> Option<RequestUsage> {
+#[derive(Clone, Debug)]
+pub(crate) struct FinalResponseUsage {
+    pub usage: RequestUsage,
+    pub response_id: Option<String>,
+}
+
+pub(crate) fn final_response_usage(value: &Value) -> Option<FinalResponseUsage> {
     let response = value.get("response").unwrap_or(value);
     if response.get("status").and_then(Value::as_str) != Some("completed")
         || response.get("error").is_some_and(|error| !error.is_null())
         || response.get("incomplete_details").is_some_and(|details| !details.is_null())
+        || response.get("usage").is_none()
     {
         return None;
     }
-    let usage = response.get("usage")?;
-    let cached = usage.pointer("/input_tokens_details/cached_tokens")?.as_u64()?;
-    let parsed = usage_from_responses_usage(usage)?;
-    (cached <= parsed.input_tokens && parsed.reasoning_tokens <= parsed.output_tokens)
-        .then_some(parsed)
+    let parsed = usage_from_response_json(value)?;
+    let response_id = response
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()))
+        .map(str::to_owned);
+    (parsed.cached_tokens <= parsed.input_tokens
+        && parsed.reasoning_tokens <= parsed.output_tokens
+        && (parsed.cached_tokens_known || response_id.is_some()))
+        .then_some(FinalResponseUsage { usage: parsed, response_id })
 }
 
-/// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage。
+/// Chat 转换的输入不含缓存；先对齐实际送达用量，日志仍保留上游含缓存口径。
+pub(crate) fn converted_final_response_usage(
+    response: &Value,
+    usage: Option<RequestUsage>,
+) -> Option<FinalResponseUsage> {
+    let usage = usage?;
+    if response["status"] != "completed"
+        || response.get("error").is_some_and(|value| !value.is_null())
+        || response.get("incomplete_details").is_some_and(|value| !value.is_null())
+    {
+        return None;
+    }
+    let delivered = usage_from_response_json(response)?;
+    if delivered.input_tokens.checked_add(usage.cached_tokens) != Some(usage.input_tokens)
+        || delivered.cached_tokens != usage.cached_tokens
+        || delivered.output_tokens != usage.output_tokens
+        || delivered.reasoning_tokens != usage.reasoning_tokens
+        || usage.reasoning_tokens > usage.output_tokens
+    {
+        return None;
+    }
+    let response_id = response["id"]
+        .as_str()
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_graphic()))?;
+    Some(FinalResponseUsage {
+        usage,
+        response_id: Some(response_id.to_owned()),
+    })
+}
+
+/// 从非流式 Responses JSON（或 `response.completed` 的 data）里提取 usage 与实际 service_tier（#3065）。
 pub fn usage_from_response_json(value: &Value) -> Option<RequestUsage> {
-    let usage = value
-        .get("response")
+    let response_obj = value.get("response");
+    let usage = response_obj
         .and_then(|response| response.get("usage"))
         .or_else(|| value.get("usage"))?;
-    usage_from_responses_usage(usage)
+    let mut parsed = usage_from_responses_usage(usage)?;
+    let tier = response_obj
+        .and_then(|response| response.get("service_tier"))
+        .or_else(|| value.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if tier.is_some() {
+        parsed.service_tier = tier;
+    }
+    Some(parsed)
 }
 
 /// Responses / Anthropic 形状的 usage 对象（input_tokens / output_tokens）。
 fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64)?;
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64)?;
-    let cached_tokens = usage
-        .pointer("/input_tokens_details/cached_tokens")
-        .and_then(Value::as_u64)
-        .or_else(|| usage.get("cache_read_input_tokens").and_then(Value::as_u64))
-        .unwrap_or(0);
+    // Anthropic 形状：`input_tokens` 只是不含缓存的普通输入，总输入要加
+    // 缓存读取和缓存写入；Responses 形状：`input_tokens` 已含缓存命中，
+    // 不能重复累加（#3380）。
+    let cache_read = usage
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64);
+    let cache_creation = usage
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64);
+    let cached_tokens = cache_read.or_else(|| {
+        usage
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+    });
     let reasoning_tokens = usage
         .pointer("/output_tokens_details/reasoning_tokens")
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Some(RequestUsage {
-        input_tokens,
+        input_tokens: input_tokens + cache_read.unwrap_or(0) + cache_creation.unwrap_or(0),
         output_tokens,
-        cached_tokens,
+        cached_tokens: cached_tokens.unwrap_or(0),
+        cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        service_tier: None,
     })
 }
 
-/// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段）。
+/// 从任意响应 JSON 里尽力提取 usage（含 chat completions 的 prompt/completion 字段与 service_tier）。
 pub fn usage_from_body_bytes(body: &[u8]) -> Option<RequestUsage> {
     let value: Value = serde_json::from_slice(body).ok()?;
     if let Some(usage) = usage_from_response_json(&value) {
         return Some(usage);
     }
-    usage_from_usage_value(value.get("usage")?)
+    let mut parsed = usage_from_usage_value(value.get("usage")?)?;
+    if parsed.service_tier.is_none() {
+        parsed.service_tier = value
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
+    Some(parsed)
 }
 
 /// 从单个 usage 对象里提取用量：Responses / Anthropic 的 input/output 字段与
@@ -645,8 +1229,7 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
     let cached_tokens = usage
         .pointer("/prompt_tokens_details/cached_tokens")
         .and_then(Value::as_u64)
-        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64))
-        .unwrap_or(0);
+        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64));
     let reasoning_tokens = usage
         .pointer("/completion_tokens_details/reasoning_tokens")
         .and_then(Value::as_u64)
@@ -654,8 +1237,10 @@ pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
     Some(RequestUsage {
         input_tokens,
         output_tokens,
-        cached_tokens,
+        cached_tokens: cached_tokens.unwrap_or(0),
+        cached_tokens_known: cached_tokens.is_some(),
         reasoning_tokens,
+        service_tier: None,
     })
 }
 
@@ -664,8 +1249,49 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn request_purpose_requires_explicit_unambiguous_evidence() {
+        use super::{request_purpose, RequestPurpose::*};
+        for (body, expected) in [
+            (json!({"model":"cpx-memory/extract"}), Some(MemoryExtract)),
+            (json!({"model":"cpx-memory/consolidation"}), Some(MemoryConsolidation)),
+            (json!({"client_metadata":{"thread_source":"thread_title"}}), Some(ThreadTitle)),
+            (json!({"client_metadata":{"x-codex-turn-metadata":r#"{"turn_trigger":"memory_stage1"}"#}}), Some(MemoryExtract)),
+            (json!({"client_metadata":{"x-codex-turn-metadata":{"task_type":"memory_stage2"}}}), Some(MemoryConsolidation)),
+            (json!({"client_metadata":{"thread_source":"thread_title","task_type":"memory_stage1"}}), None),
+            (json!({"model":"gpt-6-luna","input":"memory_stage1"}), None),
+        ] {
+            assert_eq!(request_purpose(&body), expected);
+        }
+        let mut row = entry("purpose");
+        let legacy = serde_json::to_value(&row).unwrap();
+        assert!(legacy.get("purpose").is_none());
+        assert!(serde_json::from_value::<RequestLogEntry>(legacy).unwrap().purpose.is_none());
+        row.purpose = Some(MemoryExtract);
+        assert_eq!(serde_json::to_value(row).unwrap()["purpose"], "memoryExtract");
+    }
+
+    #[test]
+    fn context_summary_stays_with_the_exact_live_request() {
+        let request = entry("context-summary-exact");
+        let other = entry("context-summary-concurrent");
+        start_request(&request);
+        start_request(&other);
+        update_running_context(&request.id, &serde_json::json!({"input": "never persist this text"}));
+        update_running(&request);
+        let mut live = live_requests().lock().unwrap();
+        let saved = live.remove(&request.id).unwrap();
+        let other = live.remove(&other.id).unwrap();
+        assert!(saved.context_summary.is_some());
+        assert!(other.context_summary.is_none());
+        assert!(!serde_json::to_string(&saved.context_summary).unwrap().contains("never persist"));
+    }
+
     fn entry(id: &str) -> RequestLogEntry {
         RequestLogEntry {
+            route: None,
+            purpose: None,
+            context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
             started_at_ms: 0,
@@ -687,6 +1313,7 @@ mod tests {
             attempt_details: Vec::new(),
             state: None,
             first_token_ms: Some(120),
+            upstream_started_at_ms: None,
             estimated_output_tokens: None,
             phase: None,
             error: None,
@@ -695,10 +1322,13 @@ mod tests {
                 input_tokens: 1000,
                 output_tokens: 200,
                 cached_tokens: 900,
+                cached_tokens_known: true,
                 reasoning_tokens: 50,
+                service_tier: None,
             }),
             cache_hit_ratio: None,
             final_response_evidence: None,
+            final_response_id: None,
             agent: None,
         }
     }
@@ -707,13 +1337,58 @@ mod tests {
     fn final_response_evidence_round_trip_and_legacy_absence() {
         let legacy = serde_json::to_value(entry("legacy")).unwrap();
         assert!(legacy.get("finalResponseEvidence").is_none());
+        assert!(legacy.get("finalResponseId").is_none());
         let mut row: RequestLogEntry = serde_json::from_value(legacy).unwrap();
         assert!(row.final_response_evidence.is_none());
-        row.final_response_evidence = Some(FINAL_RESPONSE_EVIDENCE_V1.to_string());
-        let raw = serde_json::to_value(row).unwrap();
-        assert_eq!(raw["finalResponseEvidence"], "final-response-v1");
-        let parsed: RequestLogEntry = serde_json::from_value(raw).unwrap();
-        assert_eq!(parsed.final_response_evidence.as_deref(), Some("final-response-v1"));
+        assert!(row.final_response_id.is_none());
+        for marker in [FINAL_RESPONSE_EVIDENCE_V1, FINAL_RESPONSE_SUPPLIER_EVIDENCE_V1] {
+            row.final_response_evidence = Some(marker.to_string());
+            row.final_response_id = Some("resp_delivered".to_string());
+            let raw = serde_json::to_value(&row).unwrap();
+            assert_eq!(raw["finalResponseEvidence"], marker);
+            assert_eq!(raw["finalResponseId"], "resp_delivered");
+            let parsed: RequestLogEntry = serde_json::from_value(raw).unwrap();
+            assert_eq!(parsed.final_response_id.as_deref(), Some("resp_delivered"));
+            assert_eq!(parsed.final_response_evidence.as_deref(), Some(marker));
+        }
+    }
+
+    #[test]
+    fn usage_from_responses_usage_anthropic_adds_cache_read_and_write() {
+        // Anthropic 形状：input_tokens 不含缓存，总输入 = input + cache_read + cache_creation。
+        let usage = usage_from_usage_value(&json!({
+            "input_tokens": 2,
+            "output_tokens": 109,
+            "cache_read_input_tokens": 579209,
+            "cache_creation_input_tokens": 1234
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 2 + 579209 + 1234);
+        assert_eq!(usage.cached_tokens, 579209);
+        assert!(usage.cached_tokens_known);
+        // 只有 cache_read 时也要加上。
+        let usage = usage_from_usage_value(&json!({
+            "input_tokens": 2,
+            "output_tokens": 109,
+            "cache_read_input_tokens": 579209
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 579211);
+        assert_eq!(usage.cached_tokens, 579209);
+    }
+
+    #[test]
+    fn usage_from_responses_usage_responses_keeps_input_untouched() {
+        // Responses 形状：input_tokens 已含缓存命中，不能重复累加。
+        let usage = usage_from_usage_value(&json!({
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "input_tokens_details": {"cached_tokens": 88}
+        }))
+        .unwrap();
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.cached_tokens, 88);
+        assert!(usage.cached_tokens_known);
     }
 
     #[test]
@@ -721,9 +1396,31 @@ mod tests {
         let complete = json!({"status":"completed","usage":{
             "input_tokens":12,"output_tokens":3,"input_tokens_details":{"cached_tokens":0}
         }});
-        assert_eq!(final_response_usage(&complete).unwrap().cached_tokens, 0);
+        assert_eq!(
+            final_response_usage(&complete).unwrap().usage.cached_tokens,
+            0
+        );
+        let long = "response".repeat(96);
+        for (id, expected) in [
+            ("resp_ok", Some("resp_ok")),
+            ("", None),
+            ("two words", None),
+            (long.as_str(), Some(long.as_str())),
+        ] {
+            let mut response = complete.clone();
+            response["id"] = json!(id);
+            assert_eq!(
+                final_response_usage(&response)
+                    .unwrap()
+                    .response_id
+                    .as_deref(),
+                expected
+            );
+        }
         for pointer in [
-            "/status", "/usage/input_tokens", "/usage/output_tokens",
+            "/status",
+            "/usage/input_tokens",
+            "/usage/output_tokens",
             "/usage/input_tokens_details/cached_tokens",
         ] {
             let mut missing = complete.clone();
@@ -750,6 +1447,48 @@ mod tests {
     }
 
     #[test]
+    fn final_response_supplier_receipt_preserves_unknown_cache() {
+        let mut response = json!({"id":"resp_supplier","status":"completed",
+            "usage":{"input_tokens":12,"output_tokens":3}});
+        let terminal = final_response_usage(&response).unwrap();
+        assert_eq!(terminal.response_id.as_deref(), Some("resp_supplier"));
+        assert!(!terminal.usage.cached_tokens_known);
+        assert_eq!(terminal.usage.cache_hit_ratio(), None);
+        for id in ["", "two words"] {
+            response["id"] = json!(id);
+            assert!(final_response_usage(&response).is_none());
+        }
+        response["id"] = json!("resp_supplier");
+        for status in ["in_progress", "incomplete", "failed"] {
+            response["status"] = json!(status);
+            assert!(final_response_usage(&response).is_none());
+        }
+    }
+
+    #[test]
+    fn request_usage_distinguishes_missing_and_explicit_zero_cache() {
+        for (usage, known) in [
+            (json!({"input_tokens": 10, "output_tokens": 2}), false),
+            (json!({"input_tokens": 10, "output_tokens": 2,
+                "input_tokens_details": {"cached_tokens": 0}}), true),
+            (json!({"prompt_tokens": 10, "completion_tokens": 2}), false),
+            (json!({"prompt_tokens": 10, "completion_tokens": 2,
+                "prompt_tokens_details": {"cached_tokens": 0}}), true),
+        ] {
+            let parsed = usage_from_usage_value(&usage).unwrap();
+            assert_eq!(parsed.cached_tokens, 0);
+            assert_eq!(parsed.cached_tokens_known, known);
+            assert_eq!(serde_json::to_value(&parsed).unwrap()["cachedTokensKnown"], known);
+            assert_eq!(parsed.cache_hit_ratio(), known.then_some(0.0));
+        }
+        let legacy: RequestUsage = serde_json::from_value(json!({
+            "inputTokens": 10, "outputTokens": 2, "cachedTokens": 0
+        }))
+        .unwrap();
+        assert!(!legacy.cached_tokens_known);
+    }
+
+    #[test]
     fn upstream_model_binding_uses_mutated_body_and_is_not_deserialized() {
         let mut trace = RequestTrace::default();
         let mut body = json!({"model":"before-middleware"});
@@ -765,6 +1504,29 @@ mod tests {
         trace.bind_upstream_model(&json!({}));
         assert!(!trace.upstream_model_bound);
         assert!(trace.upstream_model.is_empty());
+    }
+
+    #[test]
+    fn appending_records_physical_time_without_reordering_completion_times() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("request-log.jsonl");
+        let before = crate::launcher::current_time_ms();
+        for completed in [200, 100] {
+            let mut row = entry(&completed.to_string());
+            row.timestamp_ms = completed;
+            append_request_log_at(&path, &row).unwrap();
+        }
+        let after = crate::launcher::current_time_ms();
+        let rows: Vec<Value> = std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(rows[0]["timestampMs"], 200);
+        assert_eq!(rows[1]["timestampMs"], 100);
+        let first = rows[0]["appendedAtMs"].as_u64().unwrap();
+        let last = rows[1]["appendedAtMs"].as_u64().unwrap();
+        assert!(before <= first && first <= last && last <= after);
     }
 
     #[test]
@@ -807,10 +1569,93 @@ mod tests {
         let relay = RequestLogFilter { relay_id: Some("relay-b".to_string()), since_ms: Some(3_500), ..Default::default() };
         assert_eq!(ids(&read_request_log_page_at(&path, 10, &relay).unwrap()), vec!["e3"]);
 
+        let bounded = RequestLogFilter {
+            since_ms: Some(2_000),
+            until_ms: Some(4_000),
+            ..Default::default()
+        };
+        let page = read_request_log_page_at(&path, 2, &bounded).unwrap();
+        assert_eq!(ids(&page), vec!["e2", "e1"]);
+        assert!(!page.more);
+
         let limited = read_request_log_page_at(&path, 2, &RequestLogFilter::default()).unwrap();
         assert_eq!(ids(&limited), vec!["e3", "e2"]);
         assert!(limited.more, "符合条件的不止这些");
         assert_eq!(limited.oldest_ms, Some(1_000), "最早一条按整个文件算");
+    }
+
+    #[test]
+    fn delta_reads_only_lines_after_cursor_and_resets_when_log_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("request-log.jsonl");
+        let ids = |entries: &[RequestLogEntry]| entries.iter().map(|entry| entry.id.clone()).collect::<Vec<_>>();
+        let row = |id: &str, started: u64, relay: &str| {
+            let mut row = entry(id);
+            row.started_at_ms = started;
+            row.relay_id = relay.to_string();
+            row
+        };
+        append_request_log_at(&path, &row("e0", 1_000, "relay-a")).unwrap();
+        append_request_log_at(&path, &row("e1", 2_000, "relay-b")).unwrap();
+        let page = read_request_log_page_at(&path, 10, &RequestLogFilter::default()).unwrap();
+        let cursor = page.cursor.clone().expect("非空日志要给游标");
+        assert_eq!(cursor.id, "e1", "游标指向文件里最后一条");
+
+        // 没有新记录：空结果、游标不变。
+        let idle = read_request_logs_after_at(&path, &RequestLogFilter::default(), &cursor).unwrap().unwrap();
+        assert!(idle.entries.is_empty());
+        assert_eq!(idle.cursor, cursor);
+
+        // 新写入的按条件筛；长请求开始得早、写得晚，也照样读到；游标跟到最后一行（不论是否符合条件）。
+        append_request_log_at(&path, &row("e2", 3_000, "relay-a")).unwrap();
+        append_request_log_at(&path, &row("e3", 500, "relay-a")).unwrap();
+        append_request_log_at(&path, &row("e4", 4_000, "relay-b")).unwrap();
+        let relay_a = RequestLogFilter { relay_id: Some("relay-a".to_string()), ..Default::default() };
+        let delta = read_request_logs_after_at(&path, &relay_a, &cursor).unwrap().unwrap();
+        assert_eq!(ids(&delta.entries), vec!["e3", "e2"], "新写入的倒序返回，供应商条件照常生效");
+        assert_eq!(delta.cursor.id, "e4");
+        let full = read_request_log_page_at(&path, 10, &RequestLogFilter::default()).unwrap();
+        assert_eq!(full.cursor.as_ref(), Some(&delta.cursor), "增量游标和整页读的一致");
+
+        // 日志被清空或改写过：游标对不上，要求整页重读。
+        clear_request_logs_at(&path).unwrap();
+        assert!(read_request_logs_after_at(&path, &RequestLogFilter::default(), &delta.cursor).unwrap().is_none());
+        for index in 0..6 {
+            append_request_log_at(&path, &row(&format!("n{index}"), 10_000 + index, "relay-a")).unwrap();
+        }
+        assert!(
+            read_request_logs_after_at(&path, &RequestLogFilter::default(), &delta.cursor).unwrap().is_none(),
+            "同一偏移上换成了别的记录"
+        );
+    }
+
+    #[test]
+    fn page_unknown_provider_filter_only_keeps_requests_without_relay() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("request-log.jsonl");
+        for (index, relay) in ["relay-a", "", "relay-b", "  ", ""].into_iter().enumerate() {
+            let mut row = entry(&format!("e{index}"));
+            row.started_at_ms = 1_000 * (index as u64 + 1);
+            row.relay_id = relay.to_string();
+            row.relay_name = if relay.is_empty() { String::new() } else { format!("name-{relay}") };
+            append_request_log_at(&path, &row).unwrap();
+        }
+        let ids = |filter: &RequestLogFilter| {
+            read_request_log_page_at(&path, 10, filter)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        };
+
+        let unknown = RequestLogFilter { relay_unknown: true, ..Default::default() };
+        assert_eq!(ids(&unknown), vec!["e4", "e3", "e1"], "「未知」只留没有供应商的请求");
+        let ranged = RequestLogFilter { relay_unknown: true, since_ms: Some(3_500), ..Default::default() };
+        assert_eq!(ids(&ranged), vec!["e4", "e3"], "时间段照常生效");
+        assert_eq!(ids(&RequestLogFilter::default()).len(), 5, "不筛供应商仍是全部");
+        let named = RequestLogFilter { relay_id: Some("relay-b".to_string()), ..Default::default() };
+        assert_eq!(ids(&named), vec!["e2"], "普通供应商 id 筛选不变");
     }
 
     #[test]
@@ -829,6 +1674,12 @@ mod tests {
             json!("server_is_overloaded")
         );
         assert_eq!(raw["attemptDetails"][0]["delayMs"], json!(250));
+        retried.upstream_started_at_ms = Some(1_700_000_000_123);
+        retried.started_at_ms = 1_700_000_000_123 - 9_000;
+        let raw = serde_json::to_value(&retried).unwrap();
+        assert_eq!(raw["upstreamStartedAtMs"], json!(1_700_000_000_123u64));
+        let parsed: RequestLogEntry = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(parsed.upstream_started_at_ms, retried.upstream_started_at_ms);
         let parsed: RequestLogEntry = serde_json::from_value(raw).unwrap();
         assert_eq!(parsed.attempt_details, retried.attempt_details);
 
@@ -895,6 +1746,46 @@ mod tests {
     }
 
     #[test]
+    fn many_active_requests_keep_actual_supplier_and_first_token() {
+        let _guard = request_log_test_guard();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(REQUEST_LOG_FILE);
+        set_request_log_path_for_tests(Some(path.clone()));
+        for index in 0..96 {
+            start_request(&entry(&format!("active-{index:03}")));
+        }
+        let trace = RequestTrace {
+            relay_id: "actual-relay".into(),
+            relay_name: "Actual relay".into(),
+            upstream_model: "actual-model".into(),
+            wire_api: "responses".into(),
+            ..Default::default()
+        };
+        update_running_route("active-000", &trace, true);
+        assert_eq!(running_requests().len(), 96);
+        let mut finished = entry("active-000");
+        finished.relay_id.clear();
+        finished.first_token_ms = None;
+        finish_request(&finished);
+        let saved = read_request_logs_at(&path, 1).unwrap().pop().unwrap();
+        assert_eq!(saved.relay_id, "actual-relay");
+        assert_eq!(saved.upstream_model, "actual-model");
+        assert_eq!(saved.first_token_ms, Some(120));
+        let mut final_route = entry("active-001");
+        final_route.relay_id = "final-relay".into();
+        finish_request(&final_route);
+        assert_eq!(
+            read_request_logs_at(&path, 1).unwrap()[0].relay_id,
+            "final-relay"
+        );
+        for index in 2..96 {
+            finish_request(&entry(&format!("active-{index:03}")));
+        }
+        assert!(running_requests().is_empty());
+        set_request_log_path_for_tests(None);
+    }
+
+    #[test]
     fn live_route_and_snapshot_updates_preserve_stream_progress() {
         let _guard = request_log_test_guard();
         let mut running = entry("live-route-progress");
@@ -942,6 +1833,37 @@ mod tests {
         live_requests().lock().unwrap().remove(&running.id);
         update_running_route(&running.id, &RequestTrace::default(), false);
         assert!(!running_requests().iter().any(|row| row.id == running.id));
+    }
+
+    #[test]
+    fn interrupted_utf8_row_does_not_hide_or_consume_completed_requests() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        append_request_log_at(&path, &entry("before")).unwrap();
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"relayName\":\"\xe6\xb5").unwrap();
+        drop(file);
+
+        let first = read_request_log_page_at(&path, 10, &Default::default()).unwrap();
+        assert_eq!(first.entries.len(), 1);
+        let cursor = first.cursor.unwrap();
+        assert_eq!(cursor.id, "before");
+        append_request_log_at(&path, &entry("after")).unwrap();
+        for rows in [
+            read_request_logs_at(&path, 10).unwrap(),
+            read_recent_request_logs_at(&path, 10).unwrap(),
+            read_request_log_page_at(&path, 10, &Default::default()).unwrap().entries,
+        ] {
+            assert_eq!(
+                rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+                ["after", "before"]
+            );
+        }
+        let delta = read_request_logs_after_at(&path, &Default::default(), &cursor).unwrap().unwrap();
+        assert_eq!(delta.entries.len(), 1);
+        assert_eq!(delta.entries[0].id, "after");
     }
 
     #[test]
@@ -1012,6 +1934,470 @@ mod tests {
     }
 
     #[test]
+    fn shared_log_honors_foreign_capture_and_serializes_append_with_replace() {
+        const TEST: &str = "request_log::tests::shared_log_honors_foreign_capture_and_serializes_append_with_replace";
+        if let Some(path) = std::env::var_os("CPP_LOG_ROTATION_CHILD").map(PathBuf::from) {
+            let capture = RequestLogCapture::new(path.clone()).unwrap();
+            std::fs::write(&path, b"old\n".repeat(600_000)).unwrap();
+            std::fs::write(path.with_added_extension("ready"), []).unwrap();
+            wait_for(&path.with_added_extension("appended"));
+            let contents = std::fs::read(&path).unwrap();
+            assert!(contents.len() as u64 > MAX_LOG_BYTES);
+            capture.commit(&capture_snapshot(&path, &contents).unwrap()).unwrap();
+            return;
+        }
+        if let Some(path) = std::env::var_os("CPP_LOG_APPEND_CHILD").map(PathBuf::from) {
+            wait_for(&path.with_added_extension("ready"));
+            append_request_log_at(&path, &entry("before")).unwrap();
+            let contents = std::fs::read(&path).unwrap();
+            assert!(contents.len() as u64 > MAX_LOG_BYTES);
+            let capture = RequestLogCapture::new(path.clone()).unwrap();
+            capture.commit(&capture_snapshot(&path, &contents).unwrap()).unwrap();
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), contents.len() as u64);
+            std::fs::write(path.with_added_extension("appended"), []).unwrap();
+            wait_for(&path.with_added_extension("copied"));
+            let probe = open_log_lock(&path, "lock").unwrap();
+            let error = fs2::FileExt::try_lock_exclusive(&probe).unwrap_err();
+            assert_eq!(error.raw_os_error(), fs2::lock_contended_error().raw_os_error());
+            std::fs::write(path.with_added_extension("contended"), []).unwrap();
+            append_request_log_at(&path, &entry("after")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let spawn = |role: &str| std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"]).env(role, &path).spawn().unwrap();
+        let mut rotate = spawn("CPP_LOG_ROTATION_CHILD");
+        let mut append = spawn("CPP_LOG_APPEND_CHILD");
+        let results = [rotate.wait().unwrap(), append.wait().unwrap()];
+        assert!(results.iter().all(|status| status.success()));
+        assert!(std::fs::metadata(&path).unwrap().len() < MAX_LOG_BYTES);
+        let entries = read_request_logs_at(&path, 10).unwrap();
+        assert_eq!(entries.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["after", "before"]);
+        // 子进程退出后，即使槽位记录还在，也不再阻止普通轮转。
+        std::fs::write(&path, b"old\n".repeat(600_000)).unwrap();
+        append_request_log_at(&path, &entry("ordinary")).unwrap();
+        assert!(std::fs::metadata(path).unwrap().len() <= KEEP_LOG_BYTES);
+    }
+
+    pub(super) fn wait_for(path: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !path.exists() {
+            assert!(std::time::Instant::now() < deadline, "timeout: {path:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn captured_rotation_keeps_every_concurrent_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let retention = RequestLogCapture::new(path.clone()).unwrap();
+        let other_capture = RequestLogCapture::new(path.clone()).unwrap();
+        let padding = "p".repeat(64 * 1024);
+        let ids: Vec<_> = (0..40).map(|index| format!("before-{index}")).collect();
+        for id in &ids {
+            let mut item = entry(id);
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        let contents = std::fs::read(&path).unwrap();
+        assert!(contents.len() as u64 > MAX_LOG_BYTES);
+        let snapshot = capture_snapshot(&path, &contents).unwrap();
+        for index in 0..40 {
+            let mut item = entry(&format!("after-{index}"));
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        assert_eq!(read_request_logs_at(&path, 100).unwrap().len(), 80);
+        assert!(!retention.commit(&snapshot).unwrap(), "等待另一采集器时不忙轮询");
+        assert_eq!(read_request_logs_at(&path, 100).unwrap().len(), 80);
+        assert!(other_capture.commit(&snapshot).unwrap());
+        let retained = read_request_logs_at(&path, 100).unwrap();
+        assert_eq!(retained.len(), 40);
+        assert_eq!(
+            retained.iter().filter(|row| row.id.starts_with("after-")).count(),
+            40
+        );
+        let contents = std::fs::read(&path).unwrap();
+        let snapshot = capture_snapshot(&path, &contents).unwrap();
+        assert!(!retention.commit(&snapshot).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), contents.len() as u64);
+        assert!(!other_capture.commit(&snapshot).unwrap());
+        assert!(std::fs::metadata(&path).unwrap().len() <= KEEP_LOG_BYTES);
+        drop(other_capture);
+        drop(retention);
+        for index in 0..32 {
+            let mut item = entry(&format!("ordinary-{index}"));
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+        assert_eq!(read_request_logs_at(&path, 1).unwrap()[0].id, "ordinary-31");
+        let _reopened = RequestLogCapture::new(path.clone()).unwrap();
+        for index in 0..40 {
+            let mut item = entry(&format!("reopened-{index}"));
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() > MAX_LOG_BYTES);
+        assert_eq!(
+            read_request_logs_at(&path, 100).unwrap().iter()
+                .filter(|row| row.id.starts_with("reopened-")).count(),
+            40
+        );
+    }
+
+    fn capture_snapshot(path: &Path, contents: &[u8]) -> Option<RequestLogSnapshot> {
+        let _guard = lock_request_log().unwrap();
+        let lock = lock_request_log_file(path).unwrap();
+        RequestLogSnapshot::new(path, &lock, &std::fs::File::open(path).unwrap(), contents).unwrap()
+    }
+
+    #[test]
+    fn replacement_log_requires_each_collector_to_commit_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let first = RequestLogCapture::new(path.clone()).unwrap();
+        let second = RequestLogCapture::new(path.clone()).unwrap();
+        let old = b"old\n".repeat(800_000);
+        let new = b"new\n".repeat(800_000);
+        std::fs::write(&path, &old).unwrap();
+        first.commit(&capture_snapshot(&path, &old).unwrap()).unwrap();
+        crate::settings::atomic_write(&path, &new).unwrap();
+        let snapshot = capture_snapshot(&path, &new).unwrap();
+        second.commit(&snapshot).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), new.len() as u64);
+        first.commit(&snapshot).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= KEEP_LOG_BYTES);
+    }
+
+    #[test]
+    fn captured_rotation_refuses_rewritten_or_cleared_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let retention = RequestLogCapture::new(path.clone()).unwrap();
+        let padding = "p".repeat(64 * 1024);
+        let ids: Vec<_> = (0..40).map(|index| format!("entry-{index}")).collect();
+        for id in &ids {
+            let mut item = entry(id);
+            item.relay_name = padding.clone();
+            append_request_log_at(&path, &item).unwrap();
+        }
+        let contents = std::fs::read(&path).unwrap();
+        let snapshot = capture_snapshot(&path, &contents).unwrap();
+        let mut rewritten = contents;
+        let start = snapshot.len as usize - snapshot.anchor.len();
+        let position = start + snapshot.anchor.iter().position(|byte| *byte == b'p').unwrap();
+        rewritten[position] = b'q';
+        std::fs::write(&path, &rewritten).unwrap();
+        assert!(retention.commit(&snapshot).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), rewritten.len() as u64);
+        clear_request_logs_at(&path).unwrap();
+        rewritten[position] = b'p';
+        std::fs::write(&path, &rewritten).unwrap();
+        assert!(retention.commit(&snapshot).unwrap());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), rewritten.len() as u64);
+        assert!(capture_snapshot(&path, b"{").is_none());
+    }
+
+    #[test]
+    fn prolonged_capture_failure_bounds_log_and_marks_missing_prefix() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let _retention = RequestLogCapture::new(path.clone()).unwrap();
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.seek(SeekFrom::Start(MAX_CAPTURE_LOG_BYTES - 1)).unwrap();
+        file.write_all(b"\n").unwrap();
+        drop(file);
+        append_request_log_at(&path, &entry("still-recorded")).unwrap();
+        let contents = std::fs::read(&path).unwrap();
+        let header = contents.split(|byte| *byte == b'\n').next().unwrap();
+        let gap: Value = serde_json::from_slice(header).unwrap();
+        assert!(gap["captureGapBeforeMs"].as_u64().unwrap() > 0);
+        assert!(contents.len() < KEEP_LOG_BYTES as usize);
+        assert_eq!(read_request_logs_at(&path, 1).unwrap()[0].id, "still-recorded");
+    }
+
+    #[test]
+    fn concurrent_appends_survive_log_trimming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
+        let count = (MAX_LOG_BYTES as usize - 16 * 1024) / filler.len();
+        std::fs::write(&path, filler.repeat(count)).unwrap();
+
+        let workers = 12;
+        let per_worker = 96;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(workers));
+        let threads: Vec<_> = (0..workers)
+            .map(|worker| {
+                let path = path.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    for number in 0..per_worker {
+                        append_request_log_at(&path, &entry(&format!("marker-{worker}-{number}")))
+                            .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let mut markers = std::collections::HashSet::new();
+        for line in contents.lines() {
+            let entry: RequestLogEntry = serde_json::from_str(line).unwrap();
+            if entry.id.starts_with("marker-") {
+                assert!(markers.insert(entry.id));
+            }
+        }
+        assert_eq!(markers.len(), workers * per_worker);
+    }
+
+    #[test]
+    fn readers_wait_for_in_process_trimming() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        std::fs::write(&path, "").unwrap();
+        let guard = lock_request_log().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (result_tx, result_rx) = std::sync::mpsc::channel();
+        let read_path = path.clone();
+        let thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            result_tx.send(read_request_logs_at(&read_path, 1)).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(matches!(
+            result_rx.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        std::fs::write(
+            &path,
+            format!("{}\n", serde_json::to_string(&entry("retained")).unwrap()),
+        )
+        .unwrap();
+        drop(guard);
+        let rows = result_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0].id, "retained");
+        thread.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trimming_preserves_custom_windows_acl() {
+        check_windows_log_acl("/inheritance:r");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn trimming_preserves_inheritable_windows_acl() {
+        check_windows_log_acl("/inheritance:e");
+    }
+
+    #[cfg(windows)]
+    fn check_windows_log_acl(inheritance: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
+        std::fs::write(
+            &path,
+            filler.repeat(MAX_LOG_BYTES as usize / filler.len() + 1),
+        )
+        .unwrap();
+        let configured = std::process::Command::new("icacls")
+            .arg(&path)
+            .args([inheritance, "/grant:r", "*S-1-5-11:(F)"])
+            .output()
+            .unwrap();
+        assert!(configured.status.success(), "failed to configure test ACL");
+        let before = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(before.status.success());
+
+        append_request_log_at(&path, &entry("trigger")).unwrap();
+
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+        let after = std::process::Command::new("icacls")
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(after.status.success());
+        assert!(
+            after.stdout == before.stdout,
+            "trimming changed the custom ACL"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn trimming_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
+        std::fs::write(
+            &path,
+            filler.repeat(MAX_LOG_BYTES as usize / filler.len() + 1),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        crate::settings::atomic_write_stream(&path, |file| {
+            use std::io::Write;
+            assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+            file.write_all(&std::fs::read(&path)?)
+        }, true).unwrap();
+
+        append_request_log_at(&path, &entry("trigger")).unwrap();
+
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn concurrent_appends_and_clears_leave_complete_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let workers = 8;
+        let start = std::sync::Arc::new(std::sync::Barrier::new(workers + 1));
+        let clear_finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let threads: Vec<_> = (0..workers)
+            .map(|worker| {
+                let path = path.clone();
+                let start = start.clone();
+                let clear_finished = clear_finished.clone();
+                std::thread::spawn(move || {
+                    start.wait();
+                    for number in 0..96 {
+                        append_request_log_at(&path, &entry(&format!("marker-{worker}-{number}")))
+                            .unwrap();
+                    }
+                    while !clear_finished.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                    append_request_log_at(&path, &entry(&format!("after-clear-{worker}"))).unwrap();
+                })
+            })
+            .collect();
+        start.wait();
+        for _ in 0..64 {
+            clear_request_logs_at(&path).unwrap();
+            std::thread::yield_now();
+        }
+        clear_finished.store(true, Ordering::Release);
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let entries: Vec<RequestLogEntry> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for worker in 0..workers {
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.id == format!("after-clear-{worker}"))
+            );
+        }
+    }
+
+    #[test]
+    fn append_failure_is_reported_without_stopping_usage() {
+        const CHILD_DIR: &str = "CODEX_PLUS_REQUEST_LOG_FAILURE_TEST_DIR";
+        const POISON_LOCK: &str = "CODEX_PLUS_REQUEST_LOG_POISON_LOCK";
+        if let Some(root) = std::env::var_os(CHILD_DIR) {
+            let root = PathBuf::from(root);
+            let request_path = root.join("request-log-directory");
+            let diagnostic_path = root.join("diagnostic.jsonl");
+            if std::env::var_os(POISON_LOCK).is_some() {
+                let poisoned = std::thread::spawn(|| {
+                    let _guard = lock_request_log().unwrap();
+                    panic!("poison test lock");
+                });
+                assert!(poisoned.join().is_err());
+            } else {
+                std::fs::create_dir(&request_path).unwrap();
+            }
+            set_request_log_path_for_tests(Some(request_path));
+            crate::diagnostic_log::set_diagnostic_log_path_for_tests(Some(diagnostic_path.clone()));
+
+            finish_request(&entry("failed-append"));
+
+            let diagnostics = std::fs::read_to_string(diagnostic_path).unwrap();
+            assert!(diagnostics.contains("\"event\":\"request_log.write_or_trim_failed\""));
+            let usage_path = root.join("state").join("gateway-usage.json");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let usage = loop {
+                if let Ok(contents) = std::fs::read(&usage_path) {
+                    break serde_json::from_slice::<Value>(&contents).unwrap();
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "usage was not recorded"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            let rows = usage["days"]
+                .as_object()
+                .unwrap()
+                .values()
+                .flat_map(|day| day.as_array().unwrap().iter());
+            assert!(rows.into_iter().any(|row| {
+                row["providerId"] == "relay-a" && row["calls"] == 1 && row["inputTokens"] == 1000
+            }));
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        for mode in ["unwritable", "poisoned"] {
+            let root = dir.path().join(mode);
+            std::fs::create_dir(&root).unwrap();
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "request_log::tests::append_failure_is_reported_without_stopping_usage",
+                    "--nocapture",
+                ])
+                .env(CHILD_DIR, &root)
+                .env("CODEX_PLUS_STATE_DIR", root.join("state"))
+                .env("CODEX_HOME", &root)
+                .env("APPDATA", &root)
+                .env("LOCALAPPDATA", &root)
+                .env("TEMP", &root)
+                .env("TMP", &root)
+                .env_remove("CODEX_SQLITE_HOME")
+                .env_remove(POISON_LOCK);
+            if mode == "poisoned" {
+                command.env(POISON_LOCK, "1");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
     fn usage_is_extracted_from_completed_response() {
         let completed = json!({
             "type": "response.completed",
@@ -1037,5 +2423,58 @@ mod tests {
         assert_eq!(usage.output_tokens, 5);
         assert_eq!(usage.cached_tokens, 4);
         assert!(usage_from_body_bytes(b"not-json").is_none());
+    }
+
+    #[tokio::test]
+    async fn cancel_live_request_wakes_wait_cancelled_and_cleans_up_on_finish() {
+        let _guard = request_log_test_guard();
+        let entry = RequestLogEntry {
+            id: "live-cancel-test-1".to_string(),
+            timestamp_ms: 1,
+            started_at_ms: 1,
+            duration_ms: 0,
+            method: "POST".to_string(),
+            path: "/v1/responses".to_string(),
+            status_code: 0,
+            success: false,
+            stream: true,
+            model: "gpt-5".to_string(),
+            thread_id: None,
+            upstream_model: "gpt-5".to_string(),
+            relay_id: "r1".to_string(),
+            relay_name: "Relay".to_string(),
+            wire_api: "Responses".to_string(),
+            attempts: 1,
+            auto_retries: 0,
+            retry_reasons: Vec::new(),
+            attempt_details: Vec::new(),
+            first_token_ms: None,
+            upstream_started_at_ms: None,
+            usage: None,
+            estimated_output_tokens: None,
+            error: None,
+            phase: Some("waiting".to_string()),
+            state: Some("running".to_string()),
+            agent: None,
+            route: None,
+            purpose: None,
+            context_summary: None,
+            final_response_evidence: None,
+            final_response_id: None,
+            cache_hit_ratio: None,
+            stream_outcome: None,
+        };
+        start_request(&entry);
+        let waiter = tokio::spawn(async move {
+            wait_cancelled(Some("live-cancel-test-1")).await;
+        });
+        assert!(cancel_live_request("live-cancel-test-1"));
+        tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("wait_cancelled should wake promptly")
+            .unwrap();
+        assert!(!cancel_live_request("missing-id"));
+        finish_request(&entry);
+        assert!(!cancel_live_request("live-cancel-test-1"));
     }
 }

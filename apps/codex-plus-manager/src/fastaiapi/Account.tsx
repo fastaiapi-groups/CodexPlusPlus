@@ -8,7 +8,6 @@ import { Recharge } from "./Recharge";
 import { NewApiRecharge } from "./NewApiRecharge";
 import { createFastAiRechargeData, createNewApiRechargeData, type NewApiOrder, type NewApiRechargeInfo } from "./rechargeData";
 import { ServiceRouteProvider, RouteSelector, SESSION_EXPIRED_EVENT, usePlatformInvoke, useServiceRoutes } from "./ServiceRoutes";
-import { loadAgentFocus, needAgentFocusPrompt, saveAgentFocus } from "../agent-focus-store";
 import { MediaModels } from "./MediaModels";
 import { mediaStatusCache } from "./mediaStatusCache";
 import "./gate.css";
@@ -30,11 +29,7 @@ let focusEnsured = false;
 function ensureUsableFocus() {
   if (focusEnsured) return;
   focusEnsured = true;
-  try {
-    if (needAgentFocusPrompt() || loadAgentFocus() === "enhance") saveAgentFocus("all");
-  } catch {
-    // 读不了本地存储时保持上游行为。
-  }
+  // 上游 2.9 已去掉「使用模式」问卷与「只用增强功能」模式，这里不再需要迁移。
 }
 
 // 根入口只包一层；登录状态和账户卡片共享生命周期，不修改上游 App 的路由。

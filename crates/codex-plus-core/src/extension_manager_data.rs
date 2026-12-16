@@ -27,6 +27,19 @@ pub fn gateway_providers(gateway: &GatewaySettings) -> Value {
     json!({"providers": providers})
 }
 
+/// Codex 页面拓展只需配置价格，不开放管理器的其他供应商字段。
+pub fn gateway_provider_prices(gateway: &GatewaySettings) -> Value {
+    let providers: Vec<Value> = gateway.providers.iter().map(|provider| {
+        json!({
+            "id": provider.relay.id,
+            "name": provider.relay.name,
+            "price": provider.price.as_ref().map(price),
+            "modelPrices": provider.model_prices.iter().map(|(model, value)| (model.clone(), price(value))).collect::<serde_json::Map<String, Value>>(),
+        })
+    }).collect();
+    json!({"providers": providers})
+}
+
 fn price(value: &crate::gateway::store::ProviderPrice) -> Value {
     json!({"currency": value.currency, "input": value.input, "cachedInput": value.cached_input, "output": value.output})
 }
@@ -95,8 +108,15 @@ pub fn gateway_quota(
 
 pub fn installed_skills(entries: &[SkillEntry]) -> Value {
     let skills: Vec<Value> = entries.iter().filter(|entry| entry.installed).map(|entry| {
-        json!({"id": entry.id, "name": entry.name, "enabled": entry.enabled, "bundled": entry.bundled,
-            "managed": entry.managed, "agents": entry.agents, "contentHash": entry.content_hash})
+        let unknown = (!entry.enabled).then(|| entry.locations.iter()
+            .find_map(|location| location.status_error.as_deref())).flatten();
+        let mut skill = json!({"id": entry.id, "name": entry.name, "enabled": entry.enabled, "bundled": entry.bundled,
+            "managed": entry.managed, "agents": entry.agents, "contentHash": entry.content_hash});
+        if let Some(error) = unknown {
+            skill["enabled"] = Value::Null;
+            skill["statusError"] = json!(error);
+        }
+        skill
     }).collect();
     json!({"skills": skills})
 }

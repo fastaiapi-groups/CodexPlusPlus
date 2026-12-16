@@ -46,12 +46,18 @@
   /** 一条消息上插槽的挂载位置：操作按钮进原生操作行，装饰放在正文与操作行之间。 */
   function codexPlusMessageSlotHosts(role, node) {
     if (role === "assistant") {
-      const actionRow = node.querySelector(":scope > .turn-action-controls");
-      return { decorationParent: node, decorationBefore: actionRow, actionParent: actionRow?.firstElementChild || null };
+      const actionRow = node.querySelector(":scope > .turn-action-controls")
+        || [...node.children].find((child) => child.querySelector?.("button[aria-label]") && !child.matches?.("[data-codex-plus-ext]"))
+        || null;
+      return { decorationParent: node, decorationBefore: actionRow, actionParent: actionRow?.firstElementChild || actionRow || null };
     }
-    const group = node.querySelector('[class*="group/user-message"]');
+    const group = node.querySelector('[class*="group/user-message"]') || node.querySelector("[data-user-message-bubble]")?.parentElement || null;
     const bubble = group?.querySelector(":scope > [data-user-message-bubble]");
-    const actionRow = group?.querySelector(":scope > .flex-row-reverse");
+    const actionRow = group?.querySelector(":scope > .flex-row-reverse")
+      || (group && bubble
+        ? [...group.children].find((child) => child !== bubble && !child.hasAttribute("data-codex-plus-ext") && child.querySelector?.("button"))
+        : null)
+      || null;
     return {
       decorationParent: group || null,
       decorationBefore: bubble?.nextElementSibling || null,
@@ -150,11 +156,10 @@
   }
 
   function installCodexPlusSlotStyle() {
-    if (document.getElementById("codex-plus-slot-style")) return;
-    const style = document.createElement("style");
-    style.id = "codex-plus-slot-style";
-    markCodexPlusExtensionNode(style, "builtin-message-slots");
-    style.textContent = `[data-codex-plus-message-slot="actions"]{display:contents}
+    if (typeof ensureCodexPlusScopedStyle !== "function") return;
+    ensureCodexPlusScopedStyle(
+      "codex-plus-slot-style",
+      `[data-codex-plus-message-slot="actions"]{display:contents}
       .codex-plus-message-action .codex-plus-ext-icon,.codex-plus-message-action svg{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;font-size:14px;line-height:1}
       .codex-plus-message-decorations{display:flex;flex-direction:column;gap:6px;margin-top:8px;min-width:0}
       .codex-plus-message-decorations[data-role="user"]{align-self:flex-end;align-items:flex-end;max-width:var(--user-chat-width,100%)}
@@ -169,7 +174,9 @@
       .codex-plus-side-panel-toggle .codex-plus-ext-icon,.codex-plus-side-panel-toggle svg{display:inline-flex;width:16px;height:16px;align-items:center;justify-content:center;font-size:14px;line-height:1}
       .codex-plus-side-panel-toggle[aria-pressed="true"]{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent))}
       .codex-plus-ui-slot{display:flex;flex-direction:column;gap:6px;min-width:0}
-      .codex-plus-ui-slot:not(:has(.codex-plus-ui-slot-item:not(:empty):not(:has(> [data-hidden="true"]:only-child)))){display:none}
+      /* 异步渲染前的空插槽不占间距；:has() 不能嵌套。 */
+      .codex-plus-ui-slot:not(:has(> .codex-plus-ui-slot-item:not(:empty))){display:none}
+      .codex-plus-ui-slot:has(> .codex-plus-ui-slot-item:only-child > [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:has(> [data-hidden="true"]:only-child){display:none}
       .codex-plus-ui-slot-item:empty{display:none}
       [data-codex-plus-ui-slot="composer.above"]{margin:0 0 8px}
@@ -192,8 +199,9 @@
       [data-codex-plus-ui-slot="approval"]{padding:0 16px 12px}
       [data-codex-plus-ui-slot="activity.after"]{margin:4px 0 2px}
       [data-codex-plus-ui-slot="overlay"]{position:fixed;inset:0;z-index:2147483600;pointer-events:none}
-      [data-codex-plus-ui-slot="overlay"] .codex-plus-ui-slot-item>*{pointer-events:auto}`;
-    document.head.append(style);
+      [data-codex-plus-ui-slot="overlay"] .codex-plus-ui-slot-item>*{pointer-events:auto}`,
+      "builtin-message-slots",
+    );
   }
 
   let codexPlusMessageSlotsRendered = false;
@@ -290,7 +298,21 @@
     document.documentElement.style.setProperty("--codex-plus-side-panel-top", `${top}px`);
   }
 
+  function codexPlusSidePanelKeydown(event) {
+    if (event.key !== "Escape" || !codexPlusOpenSidePanelState) return;
+    if (document.querySelector(".codex-plus-ask-overlay, .codex-delete-confirm-overlay, .codex-plus-menu-popover")) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const insidePanel = Boolean(target && codexPlusOpenSidePanelState.panel.contains(target));
+    const onToggle = Boolean(target?.closest?.(".codex-plus-side-panel-toggle"));
+    const idle = event.target === document.body || event.target === document.documentElement;
+    if (!insidePanel && !onToggle && !idle) return;
+    event.preventDefault();
+    event.stopPropagation();
+    closeCodexPlusSidePanel();
+  }
+
   function closeCodexPlusSidePanel() {
+    window.removeEventListener("keydown", codexPlusSidePanelKeydown, true);
     const state = codexPlusOpenSidePanelState;
     if (!state) return false;
     codexPlusOpenSidePanelState = null;
@@ -325,6 +347,8 @@
     document.body.appendChild(panel);
     const state = { id, scriptKey: definition.scriptKey, panel, cleanup: null };
     codexPlusOpenSidePanelState = state;
+    window.removeEventListener("keydown", codexPlusSidePanelKeydown, true);
+    window.addEventListener("keydown", codexPlusSidePanelKeydown, true);
     const container = panel.querySelector(".codex-plus-side-panel-body");
     const result = runCodexPlusExtensionCallback(definition.scriptKey, "sidePanel.render", () => definition.render({
       container,
@@ -577,7 +601,11 @@
   function pruneRemovedCodexPlusUiSlots(mutations) {
     if (!codexPlusUiSlotsRendered && !codexPlusUiSlotCleanups.size) return false;
     const repairs = new Map();
+    let composerFallback = false;
     for (const mutation of mutations || []) {
+      // 回切缓存的会话不会新增输入框。拓展暂挂在原生卡片后时，首帧前恢复上下插槽。
+      composerFallback ||= !document.hidden && mutation.previousSibling?.hasAttribute?.("data-composer-surface-variant")
+        && mutation.addedNodes[0]?.hasAttribute?.("data-codex-plus-ext");
       for (const node of mutation.removedNodes || []) {
         if (node.nodeType !== 1 || node.isConnected) continue;
         const containers = node.matches?.("[data-codex-plus-slot-item]") ? [node] : [];
@@ -594,6 +622,7 @@
         }
       }
     }
+    if (composerFallback) refreshCodexPlusUiSlots(["composer.above", "composer.below"]);
     for (const [slot, parents] of repairs) {
       if (!codexPlusExtensionItems(codexPlusRegistry.slots).some((item) => item.slot === slot)) continue;
       if (codexPlusUiSlotAnchors(slot).some((anchor) => parents.has(anchor.parent))) return true;
@@ -603,7 +632,7 @@
 
   let codexPlusUiSlotsRendered = false;
 
-  function refreshCodexPlusUiSlots() {
+  function refreshCodexPlusUiSlots(slots = codexPlusUiSlotNames) {
     for (const [node, item] of [...codexPlusUiSlotCleanups]) {
       if (!node.isConnected || codexPlusRegistry.slots.get(item.id) !== item) codexPlusRunSlotCleanup(node);
     }
@@ -620,7 +649,7 @@
     }
     codexPlusUiSlotsRendered = true;
     installCodexPlusSlotStyle();
-    for (const slot of codexPlusUiSlotNames) {
+    for (const slot of slots) {
       const slotItems = items.filter((item) => item.slot === slot);
       const anchors = slotItems.length ? codexPlusUiSlotAnchors(slot) : [];
       const parents = new Set(anchors.map((anchor) => anchor.parent));

@@ -45,11 +45,14 @@ fn legacy_placeholder_keys_restore_without_unrejecting_real_conflicts() {
                 attempts: Some(1),
                 auto_retries: Some(0),
                 final_response_evidence: None,
+                final_response_id: None,
                 agent: String::new(),
                 usage: Some(RequestEvidenceUsage {
                     input_tokens: Some(100),
                     output_tokens: Some(10),
                     cached_tokens: Some(20),
+                    cached_tokens_known: None,
+                    reasoning_tokens: None,
                 }),
             };
             let mut saved = VerifiedAttribution {
@@ -63,6 +66,8 @@ fn legacy_placeholder_keys_restore_without_unrejecting_real_conflicts() {
                 at,
                 request: request.clone(),
                 rejected: conflict == "rejected",
+                ambiguity_rejected: false,
+                version: 0,
             };
             match conflict {
                 "model" => saved.key.model = "different-known-model".into(),

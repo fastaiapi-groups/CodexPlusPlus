@@ -106,6 +106,46 @@ fn provider_and_routing_views_only_return_explicit_public_fields() {
 }
 
 #[test]
+fn provider_prices_preserve_whole_prices_and_original_model_keys() {
+    let mut gateway = gateway();
+    gateway.providers[0] = serde_json::from_value(json!({
+        "relay": gateway.providers[0].relay,
+        "enabled": false,
+        "proxy": "SECRET_PROXY",
+        "unknown": "SECRET_EXTRA",
+        "price": {"currency":"USD","input":1.0,"cachedInput":0.5,"output":2.0},
+        "modelPrices": {
+            "ALPHA[1M]": {"currency":"USD","input":7.0,"cachedInput":0.0,"output":0.0},
+            "alpha": {"currency":"CNY","input":9.0,"cachedInput":2.0,"output":3.0},
+            "beta[invalid]": {"currency":"USD","input":4.0,"cachedInput":1.0,"output":5.0}
+        }
+    })).unwrap();
+    let provider = &gateway.providers[0];
+    let view = public::gateway_provider_prices(&gateway);
+    assert_eq!(view, json!({"providers": [{
+        "id": "provider",
+        "name": "Provider",
+        "price": {"currency":"USD","input":1.0,"cachedInput":0.5,"output":2.0},
+        "modelPrices": {
+            "ALPHA[1M]": {"currency":"USD","input":7.0,"cachedInput":0.0,"output":0.0},
+            "alpha": {"currency":"CNY","input":9.0,"cachedInput":2.0,"output":3.0},
+            "beta[invalid]": {"currency":"USD","input":4.0,"cachedInput":1.0,"output":5.0}
+        }
+    }]}));
+    assert_eq!(provider.price_for("alpha").unwrap().input, 7.0);
+    assert_eq!(provider.price_for(" alpha[200K] ").unwrap().cached_input, 0.0);
+    assert_eq!(provider.price_for("beta[invalid]").unwrap().input, 4.0);
+    assert_eq!(provider.price_for("beta[1M]").unwrap().input, 1.0);
+    assert!(!view.to_string().contains("SECRET"));
+
+    gateway.providers[0].price = None;
+    gateway.providers[0].model_prices.clear();
+    assert_eq!(public::gateway_provider_prices(&gateway)["providers"][0]["price"], Value::Null);
+    assert_eq!(public::gateway_provider_prices(&gateway)["providers"][0]["modelPrices"], json!({}));
+    assert!(gateway.providers[0].price_for("unknown").is_none());
+}
+
+#[test]
 fn health_snapshot_excludes_keys_and_unknown_providers() {
     let health = PoolSnapshot {
         keys: vec![KeyHealthView {
@@ -188,10 +228,15 @@ fn quota_view_distinguishes_missing_cache_from_zero_usage() {
 fn skills_view_excludes_paths_descriptions_and_uninstalled_entries() {
     let entry = SkillEntry {
         id: "skill".into(),
+        instance_key: "skill".into(),
+        conflict_kind: None,
+        safe_disable_agents: Vec::new(),
+        safe_toggle_agents: Vec::new(),
         name: "Skill".into(),
         description: "SECRET_DESCRIPTION".into(),
         repo_key: "SECRET_REPO".into(),
         repo_path: "SECRET_PATH".into(),
+        display_group_repo_key: Some("SECRET_GROUP".into()),
         installed: true,
         enabled: true,
         bundled: false,
@@ -200,6 +245,14 @@ fn skills_view_excludes_paths_descriptions_and_uninstalled_entries() {
         update_available: false,
         agents: vec!["codex".into()],
         managed: true,
+        managed_source_dir: Some("SECRET_SOURCE".into()),
+        managed_source_status: None,
+        managed_source_error: None,
+        locations: Vec::new(),
+        conflict: None,
+        original_dir: Some("SECRET_ORIGINAL_PATH".into()),
+        install_channel: "SECRET_CHANNEL".into(),
+        ..Default::default()
     };
     let mut remote = entry.clone();
     remote.installed = false;
@@ -218,6 +271,41 @@ fn skills_view_excludes_paths_descriptions_and_uninstalled_entries() {
         ],
     );
     assert!(!view.to_string().contains("SECRET"));
+}
+
+#[test]
+fn public_skills_follow_shared_native_enable_rules() {
+    let temp = tempfile::tempdir().unwrap();
+    let shared = temp.path().join("shared");
+    let manager = SkillsManager::new(
+        temp.path().join("library"), temp.path().join("backups"),
+        temp.path().join("state.json"), temp.path().join("codex"),
+    ).with_shared_skills_dir(&shared);
+    fs::create_dir_all(shared.join("example")).unwrap();
+    fs::write(shared.join("example/SKILL.md"), "---\nname: example\n---\n").unwrap();
+    assert_eq!(public::installed_skills(&manager.try_local_inventory().unwrap())["skills"][0]["enabled"], true);
+    manager.set_enabled_for("codex", "example", false).unwrap();
+    assert_eq!(public::installed_skills(&manager.try_local_inventory().unwrap())["skills"][0]["enabled"], false);
+    manager.set_enabled_for("codex", "example", true).unwrap();
+    assert_eq!(public::installed_skills(&manager.try_local_inventory().unwrap())["skills"][0]["enabled"], true);
+}
+
+#[test]
+fn public_skills_distinguish_unknown_from_disabled() {
+    let temp = tempfile::tempdir().unwrap();
+    let shared = temp.path().join("shared");
+    let codex = temp.path().join("codex");
+    let manager = SkillsManager::new(
+        temp.path().join("library"), temp.path().join("backups"),
+        temp.path().join("state.json"), &codex,
+    ).with_shared_skills_dir(&shared);
+    fs::create_dir_all(shared.join("example")).unwrap();
+    fs::create_dir_all(&codex).unwrap();
+    fs::write(shared.join("example/SKILL.md"), "---\nname: &alias example\n---\n").unwrap();
+    fs::write(codex.join("config.toml"), "[[skills.config]]\nname = \"example\"\nenabled = false\n").unwrap();
+    let view = public::installed_skills(&manager.try_local_inventory().unwrap());
+    assert!(view["skills"][0]["enabled"].is_null());
+    assert!(view["skills"][0]["statusError"].as_str().unwrap().contains("状态未知"));
 }
 
 #[test]

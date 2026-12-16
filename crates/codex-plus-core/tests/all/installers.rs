@@ -141,6 +141,55 @@ fn windows_workflows_verify_nsis_and_support_both_program_files_directories() {
 }
 
 #[test]
+fn windows_installer_carries_product_version_resource() {
+    // #3148：按产品名放行的企业管控要求安装包带版本资源。
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi").unwrap();
+    let languages = nsi.find("!insertmacro MUI_LANGUAGE \"English\"").unwrap();
+    let product_version = nsi.find("VIProductVersion").unwrap();
+    assert!(languages < product_version, "版本键要在语言加载之后");
+    assert!(nsi.contains("VIProductVersion \"${VI_VERSION}\""), "{nsi}");
+    assert!(nsi.contains("!define VI_VERSION \"0.0.0.0\""), "没传时要有兜底");
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
+        let text =
+            std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
+        assert!(text.contains("\"/DVI_VERSION=$viVersion\""), "{workflow} 要传数字版本");
+    }
+    for key in ["ProductName\" \"Codex++\"", "ProductVersion\" \"${VERSION}\"", "FileVersion\" \"${VERSION}\""] {
+        assert!(nsi.contains(key), "{key}");
+    }
+    for language in ["${LANG_SIMPCHINESE}", "${LANG_ENGLISH}"] {
+        assert!(nsi.contains(&format!("CODEX_PLUS_VERSION_KEYS {language}")), "{language}");
+    }
+}
+
+#[test]
+fn windows_installer_is_named_by_arch_and_refuses_the_wrong_arch() {
+    // arm64 安装包装在 x64 上启动不了：装前按架构拦下，文件名带架构避免上传时互相覆盖。
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi").unwrap();
+    assert!(nsi.contains("!define ARCH \"x64\""), "没传时默认 x64");
+    assert!(nsi.contains("CodexPlusPlus-${VERSION}-windows-${ARCH}-setup.exe"));
+    assert!(nsi.contains("!include \"x64.nsh\""));
+    let on_init = nsi.split_once("Function .onInit").unwrap().1.split("FunctionEnd").next().unwrap();
+    let (arm64, x64) = on_init.split_once("!else").unwrap();
+    assert!(arm64.contains("!if \"${ARCH}\" == \"arm64\""));
+    assert!(arm64.contains("${IfNot} ${IsNativeARM64}") && arm64.contains("Abort"));
+    // x64 包在 ARM64 上可经模拟运行，不能拦。
+    assert!(x64.contains("${AndIfNot} ${IsNativeARM64}") && x64.contains("Abort"));
+    assert_eq!(on_init.matches("/SD IDOK").count(), 2, "静默安装不能卡在消息框");
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
+        let text =
+            std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
+        assert!(text.contains("\"/DARCH=${{ matrix.windows_arch }}\""), "{workflow} 要传架构");
+    }
+    // 2.9.0 之前的客户端取 latest.json 里第一个 setup.exe：arm64 附件必须排在最后，
+    // 否则 x64 机器会拿到 arm64 安装包，被上面的架构检查中止，自动更新失败。
+    let release = std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
+    let latest = release.split_once("name: Generate latest.json").unwrap().1;
+    assert!(latest.contains("const isArm64 = (name) => /-arm64[-.]/i.test(name);"));
+    assert!(latest.contains(".sort((a, b) => Number(isArm64(a)) - Number(isArm64(b)))"));
+}
+
+#[test]
 fn windows_installer_writes_the_same_uninstall_key_as_the_runtime() {
     let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi").unwrap();
     assert!(nsi.contains(r"Uninstall\CodexPlusPlus"));
@@ -214,6 +263,61 @@ fn windows_installer_waits_for_normal_exit_and_cancels_without_writing_apps() {
 }
 
 #[test]
+fn windows_installer_ignores_mcp_children_owned_by_other_apps() {
+    // issue #3153：Codex / Claude 拉起的 `codex-plus-plus.exe --codex-plus-*-mcp` 子进程
+    // 在 Codex++ 退出后仍在跑，按进程名等待会一直要求「从托盘退出」，取消就中止更新。
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
+        .unwrap()
+        .replace("\r\n", "\n");
+    let wait = nsi
+        .split_once("!macro WAIT_FOR_PROCESS_EXIT")
+        .unwrap()
+        .1
+        .split_once("!macroend")
+        .unwrap()
+        .0;
+    let probe = wait.find("powershell.exe").expect("先按命令行判断");
+    assert!(wait.contains("Get-CimInstance Win32_Process -Filter 'Name=''$1'''"));
+    assert!(wait.contains("-notmatch '--codex-plus-[a-z0-9-]*-mcp'"));
+    // NSIS 里 $ 是变量前缀，PowerShell 的变量必须写成 $$。
+    assert!(wait.contains("$$_.CommandLine") && !wait.contains(" $_.CommandLine"));
+    // PowerShell 不可用（退出码非 0 / 没有标记）时退回原来的 tasklist 判断，不能直接当成已退出。
+    assert!(wait.contains("StrCmp $0 \"0\" 0 wait_tasklist"));
+    assert!(wait.contains("StrCmp $8 \"\" wait_tasklist 0"));
+    assert!(wait.contains("IntCmp $8 0 wait_done wait_done wait_running"));
+    let fallback = wait.find("wait_tasklist:\n").unwrap();
+    assert!(probe < fallback);
+    assert!(wait[fallback..].contains("tasklist.exe /FI \"IMAGENAME eq $1\" /NH"));
+
+    // MCP 子进程占着旧 exe：删不掉就改名挪开再写新文件，不能卡在「文件被占用」。
+    let install = nsi
+        .split_once("Section \"Install\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let loop_body = install
+        .split_once("main_binary_delete_loop:\n")
+        .unwrap()
+        .1
+        .split_once("main_binary_delete_failed:")
+        .unwrap()
+        .0;
+    let rename = loop_body
+        .find(r#"Rename "$INSTDIR\codex-plus-plus.exe" "$INSTDIR\codex-plus-plus.exe.$LegacyDeleteTries.old""#)
+        .expect("删不掉时改名挪开");
+    assert!(loop_body.find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#).unwrap() < rename);
+    let cleanup = install.find(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#).unwrap();
+    assert!(cleanup < install.find("main_binary_delete_loop:").unwrap());
+    assert!(nsi
+        .split_once("Section \"Uninstall\"")
+        .unwrap()
+        .1
+        .contains(r#"Delete "$INSTDIR\codex-plus-plus.exe.*.old""#));
+}
+
+#[test]
 fn windows_uninstaller_restores_proxy_config_before_deleting_main_exe() {
     // issue #406：卸载后 config.toml 仍指向本机代理，官方 Codex 一直 502。
     // 卸载器必须在进程退出后、删除主程序前让主程序清理一次。
@@ -234,6 +338,49 @@ fn windows_uninstaller_restores_proxy_config_before_deleting_main_exe() {
     let delete_exe = section.find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#).unwrap();
     assert!(last_wait < cleanup);
     assert!(cleanup < delete_exe);
+}
+
+#[test]
+fn windows_installer_guards_protected_dirs_and_locked_main_binary() {
+    // issue #3061：装到 Program Files 等系统目录时普通权限写不进 exe，报
+    // “无权限操作”并要求提权。目录页离开时先拦截并提示改目录。
+    let nsi = std::fs::read_to_string("../../scripts/installer/windows/CodexPlusPlus.nsi")
+        .unwrap()
+        .replace("\r\n", "\n");
+    assert!(nsi.contains("!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirectoryPageLeave"));
+    assert!(nsi.contains("StrCpy $4 \"$INSTDIR\" $3"));
+    assert!(nsi.contains("StrCmp \"$4\" \"$PROGRAMFILES64\" 0 protected_dir_check_next"));
+    assert!(nsi.contains("StrCmp \"$4\" \"$PROGRAMFILES\" 0 protected_dir_done"));
+    assert!(nsi.contains("Call ProtectedDirWarn"));
+    // 以管理员身份运行、确实要装到系统目录的用户仍可确认继续，不能一律拦死。
+    assert!(nsi.contains("MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2"));
+    assert!(nsi.contains("IDYES protected_dir_confirmed"));
+
+    // 覆盖升级时主 exe 可能因残留文件锁替换失败，File 直接弹系统级“无权限
+    // 操作”对话框误导用户找管理员提权；安装段必须先轮询删除并给出可重试的
+    // 明确提示。
+    let install = nsi
+        .split_once("Section \"Install\"")
+        .unwrap()
+        .1
+        .split_once("SectionEnd")
+        .unwrap()
+        .0;
+    let file_idx = install
+        .find(r#"File "${ROOT}\dist\windows\app\codex-plus-plus.exe""#)
+        .unwrap();
+    let delete_idx = install
+        .find(r#"Delete "$INSTDIR\codex-plus-plus.exe""#)
+        .unwrap();
+    assert!(delete_idx < file_idx);
+    assert!(install.contains("IntCmp $LegacyDeleteTries 20 main_binary_delete_failed"));
+    assert!(install.contains("IDRETRY main_binary_delete_retry IDCANCEL main_binary_abort"));
+    // 重试必须重新计数，否则计数越过 20 后不再弹窗、无提示地一直轮询。
+    let retry = install.split_once("main_binary_delete_retry:\n").unwrap().1;
+    let retry = retry.split_once("main_binary_abort:").unwrap().0;
+    assert!(retry.contains("StrCpy $LegacyDeleteTries 0"));
+    assert!(retry.contains("Goto main_binary_delete_loop"));
+    assert!(install.contains("main_binary_abort:\n    Abort"));
 }
 
 #[test]
@@ -516,4 +663,36 @@ mod macos_install {
         assert!(error.to_string().contains("不会改写"));
         assert_eq!(snapshot(&files), before);
     }
+}
+
+#[test]
+fn pacman_script_sets_epoch_and_workflows_cache_with_timeout() {
+    let script =
+        std::fs::read_to_string("../../scripts/installer/linux/build-pacman.sh").unwrap();
+    assert!(script.contains("EPOCH=\"1\""), "默认应设 epoch=1 压过 AUR 旧包 1:1.2.47-2");
+    assert!(script.contains("PKGREL=\"1\""), "pkgrel 保持标准默认值 1");
+    assert!(script.contains("\"${DEPENDS[@]}\""), "系统依赖安装应覆盖全部运行时 DEPENDS");
+    assert!(script.contains("epoch=${EPOCH}"), "PKGBUILD 应写入 epoch");
+    assert!(script.contains("FULL_VER=\"${EPOCH}:${VERSION}-${PKGREL}\""));
+
+    for workflow in ["pr-build.yml", "release-assets.yml"] {
+        let text =
+            std::fs::read_to_string(format!("../../.github/workflows/{workflow}")).unwrap();
+        let job = text
+            .split_once("  linux-pacman:\n")
+            .expect("应包含 linux-pacman job")
+            .1;
+        assert!(job.contains("timeout-minutes:"), "{workflow} linux-pacman 必须设超时上限");
+        assert!(job.contains("Swatinem/rust-cache@v2"), "{workflow} linux-pacman 必须启用 Rust 缓存");
+        assert!(job.contains("shared-key: linux-pacman"), "{workflow} linux-pacman 缓存键应独立");
+    }
+    let release =
+        std::fs::read_to_string("../../.github/workflows/release-assets.yml").unwrap();
+    let latest_section = release.split_once("  latest-json:\n").unwrap().1;
+    let latest_head = latest_section.split_once("    steps:\n").unwrap().0;
+    assert!(latest_head.contains("- linux-pacman"));
+    assert!(
+        !latest_head.contains("needs.linux-pacman.result == 'success'"),
+        "linux-pacman 失败不应阻塞 Windows/macOS 自动发布"
+    );
 }

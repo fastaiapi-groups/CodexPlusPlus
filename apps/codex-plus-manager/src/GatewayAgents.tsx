@@ -1,10 +1,13 @@
-/** 本地网关 · 智能体：每个 Agent 一行，接入后供应商池里的模型都出现在它自己的模型列表里，也可以在这里直接选。 */
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
+/** 本地网关 · 智能体：每个 Agent 一行，接入后共享供应商里的模型都出现在它自己的模型列表里，也可以在这里直接选。 */
+import { useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, FolderOpen, List, Loader2, Play, Search, Shuffle, Square, Star, Waypoints, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, ChevronRight, Copy, FolderOpen, LayoutGrid, List, Loader2, Play, RotateCcw, Search, Shuffle, Square, Star, Waypoints, X } from "lucide-react";
 import { t, tf } from "./i18n";
+import { appConfirm } from "./app-dialog";
+import { modelSlugFromRowName } from "./model-metadata";
 import { AgentDisconnectDialog } from "./AgentDisconnectDialog";
+import { AgentConfigButton, OpenAgentConfig } from "./AgentConfigEditor";
 import { agentDiagnosticPresentation, canReconnectAgent, diagnosticErrorLabel, diagnosticEvidenceLabel } from "./gateway-agent-safety";
 import {
   agentModels,
@@ -12,6 +15,9 @@ import {
   GROUP_MODEL_PREFIX,
   bindingFromDraft,
   disabledGroup,
+  strictTargetAvailable,
+  memoryTargetFromPicker,
+  type MemoryTarget,
   draftFromBinding,
   modelDisplay,
   ownPickerSection,
@@ -19,8 +25,11 @@ import {
   visibleOwnModels,
   pickerSections,
   providerEnabled,
+  qualifiedProvider,
+  servingProviders,
   validateDraft,
   type BindingDraft,
+  type DefaultModelSelection,
   type GatewayAgentId,
   type GatewayAgentView,
   type GatewayPayload,
@@ -29,19 +38,22 @@ import {
   maskAccountName,
   relativeTime,
   type ImageOption,
+  imageModelLabel,
   isFavoriteModel,
   toggleFavoriteModel,
   type GatewayResult,
   type OwnModels,
+  shortProviderName,
+  payloadForAgent,
 } from "./gateway-model";
 import { AppSelect } from "./AppSelect";
-import { shortProviderName } from "./GatewayModelMatrix";
-import { GatewayNavContext, publishGatewayPayload } from "./gateway-store";
+import { GatewayNavContext, publishGatewayPayload, takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
-import { singleAgent, visibleAgents } from "./agent-focus-model";
-import { useAgentFocus } from "./agent-focus-store";
-import { CxBadge, CxCard, CxEmpty, CxSection, CxStatusIcon } from "./cx-layout";
-import { AGENT_ICONS, AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
+import { useModalShell } from "./use-modal-shell";
+import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
+import { AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, moveOptionFocus, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
+import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { enabledProvidersFirst, keepListOrder, poolProviderOn } from "./codex-unified-providers";
 
 /** Codex 行的启动 / 停止：和侧栏 `cx-side-run` 用的同一份 App 状态（`App` 里只建一份，两处共用）。 */
 export type CodexRunControls = {
@@ -67,6 +79,9 @@ type ClaudeLocalRunStatus = {
   config?: { enabled?: boolean };
 };
 
+/** 主列表里的 Agent：Codex++ 专注做增强的这几个，其余通用 Agent 算实验。 */
+const CORE_AGENTS = new Set<string>(["codex", "claude", "claude-desktop", "grok"]);
+
 export function AgentsView({
   payload,
   busy,
@@ -75,24 +90,41 @@ export function AgentsView({
   onManage,
   onOpenCodexProviderSettings,
   codexRun,
+  embedded = false,
 }: {
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
   notify: Notify;
-  onManage: () => void;
-  onOpenCodexProviderSettings?: () => void;
+  onManage: (agent?: string) => void;
+  onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   /** Codex 行的启动 / 停止：不传（比如总览里的接入弹窗）就不显示那个键。 */
   codexRun?: CodexRunControls;
+  /** 嵌在别的页面的弹窗里：展开状态不和「Agent 接入」页共用。 */
+  embedded?: boolean;
 }) {
-  // 没勾选的 Agent 不列；它们已经接入的话照常工作，到设置里「我用的 Agent」重新勾选就能再管理。
-  const focus = useAgentFocus();
-  const solo = singleAgent(focus);
-  const agents = visibleAgents(focus, payload?.agents ?? []);
-  const [expanded, setExpanded] = useState<string | null>(solo);
+  const agents = payload?.agents ?? [];
+  // 展开的那一行、「未接入」折叠状态在切换页签后保留；嵌在弹窗里时不和页面共用。
+  // 从总览点某个 Agent 跳过来：展开那一行并滚到它（没接入的先展开「未接入」）。
+  const [jumped] = useState(() => (embedded ? null : takeGatewayJump("agent")));
+  const [expanded, setExpanded] = useGatewayViewState<string | null>(embedded ? null : "agents.expanded", null, jumped ?? undefined);
   const connected = agents.filter((agent) => agent.enabled);
-  const others = agents.filter((agent) => !agent.enabled);
-  const [othersOpen, setOthersOpen] = useState<boolean | null>(null);
+  // 没接入的通用 Agent（Codex / Claude / Grok 之外）收进「更多 Agent（实验）」：不再新增，已接入的照常在「已接入」里。
+  const others = agents.filter((agent) => !agent.enabled && CORE_AGENTS.has(agent.agent));
+  const experimental = agents.filter((agent) => !agent.enabled && !CORE_AGENTS.has(agent.agent));
+  const [othersOpen, setOthersOpen] = useGatewayViewState<boolean | null>(
+    embedded ? null : "agents.othersOpen",
+    null,
+    jumped && others.some((agent) => agent.agent === jumped) ? true : undefined,
+  );
+  const [experimentalOpen, setExperimentalOpen] = useGatewayViewState<boolean>(
+    embedded ? null : "agents.experimentalOpen",
+    false,
+    jumped && experimental.some((agent) => agent.agent === jumped) ? true : undefined,
+  );
+  useEffect(() => {
+    if (jumped) document.querySelector(`[data-agent-row="${CSS.escape(jumped)}"]`)?.scrollIntoView({ block: "center" });
+  }, [jumped]);
   const othersShown = othersOpen ?? connected.length === 0;
   const row = (agent: GatewayAgentView) => (
     <AgentRow
@@ -110,15 +142,21 @@ export function AgentsView({
     />
   );
   // 参照 Cursor 的 Customize：「已接入」「未接入」两节，每个 Agent 一行；选模型 + 打开开关就算接入，详情在行下展开。
-  // 单 Agent 模式只有一行，不分节，直接展开它的设置。
   const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map(row)}</CxCard>;
   return (
     <div className="gw-agents cx-page">
-      {!payload ? <CxCard><CxEmpty title={t("正在读取…")} /></CxCard> : null}
-      {solo && agents.length ? list(agents) : null}
-      {!solo && connected.length ? <CxSection count={connected.length} title={t("已接入")}>{list(connected)}</CxSection> : null}
+      {!payload ? <CxCard><CxLoading rows={4} /></CxCard> : null}
+      {payload && agents.length === 0 ? (
+        <CxCard>
+          <CxEmpty
+            detail={t("安装 Codex、Claude Code、Claude Desktop 或其他支持的 Agent 后，点击右上角刷新即可检测并接入。")}
+            title={t("未检测到已安装的 Agent")}
+          />
+        </CxCard>
+      ) : null}
+      {connected.length ? <CxSection count={connected.length} title={t("已接入")}>{list(connected)}</CxSection> : null}
       {/* 未接入的默认折叠，点标题展开；一个都没接入时直接展开，新用户不用再点一下。 */}
-      {!solo && others.length ? (
+      {others.length ? (
         <CxSection
           className="gw-agents-others"
           title={(
@@ -130,6 +168,20 @@ export function AgentsView({
           )}
         >
           {othersShown ? list(others) : null}
+        </CxSection>
+      ) : null}
+      {experimental.length ? (
+        <CxSection
+          className="gw-agents-others"
+          title={(
+            <button aria-expanded={experimentalOpen} className="cx-section-toggle" onClick={() => setExperimentalOpen(!experimentalOpen)} title={t("Codex++ 专注 Codex 与 Claude 的增强，这些 Agent 的接入不再扩充；已经接入的照常可用。")} type="button">
+              <ChevronRight aria-hidden="true" className="h-3.5 w-3.5" />
+              {t("更多 Agent（实验）")}
+              <span className="cx-section-count">{experimental.length}</span>
+            </button>
+          )}
+        >
+          {experimentalOpen ? list(experimental) : null}
         </CxSection>
       ) : null}
     </div>
@@ -151,21 +203,28 @@ export function AgentConnectDialog({
   busy: string | null;
   run: Run;
   notify: Notify;
-  onManage: () => void;
-  onOpenCodexProviderSettings?: () => void;
+  onManage: (agent?: string) => void;
+  onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   onClose: () => void;
 }) {
-  // Esc 栈：里面的下拉、确认框开着时 Esc 先关它们，不会连带关掉这个弹窗。
-  useEscapeLayer(true, onClose);
+  // Esc 栈：里面的下拉、确认框开着时 Esc 先关它们，不会连带关掉这个弹窗。每次改动立即保存，没有未保存的状态。
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const openConfig = useContext(OpenAgentConfig);
   return (
-    <div className="gw-modal-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div aria-label={t("接入 Agent")} className="gw-modal gw-agent-modal" role="dialog">
+    <div className="gw-modal-backdrop" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal gw-agent-modal">
         <header>
-          <strong>{t("接入 Agent")}</strong>
+          <strong id={titleId}>{t("接入 Agent")}</strong>
           <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="gw-modal-body gw-agent-modal-body">
-          <AgentsView busy={busy} notify={notify} onManage={onManage} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
+          <OpenAgentConfig.Provider value={openConfig && (target => {
+            if (target.agent === "codex") onClose();
+            openConfig(target);
+          })}>
+            <AgentsView busy={busy} embedded notify={notify} onManage={onManage} onOpenCodexProviderSettings={onOpenCodexProviderSettings} payload={payload} run={run} />
+          </OpenAgentConfig.Provider>
         </div>
       </div>
     </div>
@@ -190,11 +249,13 @@ function AgentRow({
   codexRun?: CodexRunControls;
   expanded: boolean;
   onToggleExpand: () => void;
-  onManage: () => void;
-  onOpenCodexProviderSettings?: () => void;
+  onManage: (agent?: string) => void;
+  onOpenCodexProviderSettings?: (addDirectProvider?: boolean) => void;
   run: Run;
   notify: Notify;
 }) {
+  // 路由组按 Agent 各自一份（#2972）：这一行的模型列表、默认模型只看这个 Agent 的路由组。
+  payload = payloadForAgent(payload, agent.agent);
   const binding = payload?.gateway.bindings[agent.agent as GatewayAgentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -257,19 +318,22 @@ function AgentRow({
       await refreshClaudeRun();
     }
   };
-  const save = async (next: BindingDraft) => {
-    const error = validateDraft(next, payload, connected ? binding?.model : undefined);
+  const save = async (next: BindingDraft, updateDraft = true, item?: PickerItem) => {
+    const error = validateDraft(next, payload, connected ? binding?.model : undefined, connected && !item ? binding?.defaultModelSelection : null);
     if (error) {
       void notify(t("还不能接入"), t(error), "warning");
       return false;
     }
-    return run(`save:${agent.agent}`, "save_gateway_binding", { agent: agent.agent, binding: bindingFromDraft(next, binding) }, t("保存网关绑定"), connected);
+    if (updateDraft) setDraft(next);
+    const saved = await run(`save:${agent.agent}`, "save_gateway_binding", { agent: agent.agent, binding: bindingFromDraft(next, binding, item) }, t("保存本地服务绑定"), connected);
+    if (!saved && updateDraft) setDraft(draft);
+    return saved;
   };
   const disconnect = () => setDisconnectTarget("disconnect");
   // 在选择器里选模型：已接入时直接改默认模型，未接入时选完即接入。
   const pick = (item: PickerItem) => {
     setPickerOpen(false);
-    void save({ ...draft, model: item.model });
+    void save({ ...draft, model: item.providerModel ?? item.model }, false, item);
   };
   // 已接入时先预览还原差异，确认后才断开并选择直连模型。
   const pickOwn = async (item: PickerItem) => {
@@ -300,7 +364,7 @@ function AgentRow({
   const modelCount = agentModels(payload, draft.poolExclude).length;
   const reconnectAllowed = canReconnectAgent(agent, payload?.relayProfilesEnabled);
   const reconnect = () =>
-    run(`save:${agent.agent}`, "save_gateway_binding", { agent: agent.agent, binding: bindingFromDraft(draft, binding) }, t("重新接入"));
+    run(`save:${agent.agent}`, "save_gateway_binding", { agent: agent.agent, binding: bindingFromDraft(draft, binding), reconnect: true }, t("重新接入"));
   const note = diagnostic.reconnect
     ? drift?.by ? tf("配置被 {0} 改了", [drift.by]) : t("当前文件与接入配置不一致")
     : connected && isClaude
@@ -308,7 +372,7 @@ function AgentRow({
     : "";
 
   return (
-    <div className="gw-agent" data-expanded={expanded}>
+    <div className="gw-agent" data-agent-row={agent.agent} data-expanded={expanded}>
       {/* 已接入时整行点击展开详情，模型下拉和开关各管各的。 */}
       <div
         className="gw-agent-row cx-row"
@@ -321,8 +385,10 @@ function AgentRow({
         <div className="cx-row-main">
           <span className="cx-row-icon gw-agent-icon-box">
             <CxStatusIcon tone={!connected ? undefined : diagnostic.tone === "error" ? "danger" : "ok"}>
-              {/* 包一层：CxStatusIcon 把直接子级的 <i> 当状态点，Claude / Grok 的遮罩图标正是 <i>。 */}
-              <span className="gw-agent-glyph"><AgentIcon agent={agent.agent} className="gw-agent-icon" /></span>
+              {/* 包一层：CxStatusIcon 把直接子级的 <i> 当状态点，单色遮罩图标正是 <i>。 */}
+              <span className="gw-agent-glyph">
+                <AgentIcon agent={agent.agent} className="gw-agent-icon" />
+              </span>
             </CxStatusIcon>
           </span>
           <span className="cx-row-copy">
@@ -344,7 +410,7 @@ function AgentRow({
                   <>
                     <span>{t("供应商配置切换已关闭，在供应商配置页打开后才能切换")}</span>
                     {onOpenCodexProviderSettings ? (
-                      <button className="gw-link gw-drift-reconnect" onClick={onOpenCodexProviderSettings} type="button">
+                      <button className="gw-link gw-drift-reconnect" onClick={() => onOpenCodexProviderSettings()} type="button">
                         {t("打开供应商页")}
                       </button>
                     ) : null}
@@ -355,6 +421,7 @@ function AgentRow({
           </span>
         </div>
         <div className="cx-row-controls">
+          <AgentConfigButton agent={agent.agent} name={agent.name} />
           <ModelPicker
             agent={agent}
             connected={connected}
@@ -363,6 +430,7 @@ function AgentRow({
               setPickerOpen(false);
               if (connected || agent.requiresDisconnectPreview) void disconnect();
             }}
+            onManageProviders={() => onManage(agent.agent)}
             onOpenChange={setPickerOpen}
             onPick={pick}
             onPickOwn={(item) => void pickOwn(item)}
@@ -410,7 +478,8 @@ function AgentRow({
                   : <Play aria-hidden="true" className="h-4 w-4" />}
             </button>
           ) : null}
-          <Switch disabled={busy !== null} label={tf("{0} 接入 Codex++", [agent.name])} on={connected} onToggle={toggle} />
+          {binding ? <ResetModelSelections agent={agent} busy={busy !== null} run={run} /> : null}
+          <Switch pending={busy !== null} label={tf("{0} 接入 Codex++", [agent.name])} on={connected} onToggle={toggle} />
           <button
             aria-expanded={expanded}
             aria-label={isClaude ? t("档位") : t("详情")}
@@ -429,6 +498,7 @@ function AgentRow({
       ) : null}
       {disconnectTarget ? (
         <AgentDisconnectDialog
+          onAddDirectProvider={onOpenCodexProviderSettings && (() => onOpenCodexProviderSettings(true))}
           agent={agent}
           busy={busy !== null}
           onApply={(previewToken) => disconnectTarget === "disconnect"
@@ -440,6 +510,22 @@ function AgentRow({
         />
       ) : null}
     </div>
+  );
+}
+
+function ResetModelSelections({ agent, busy, run }: { agent: GatewayAgentView; busy: boolean; run: Run }) {
+  const reset = async () => {
+    const accepted = await appConfirm(
+      t("重置后，历史会话可能按当前路由规则选择供应商。有效的当前默认模型供应商身份会保留；失效的当前默认选择会清除。是否继续？"),
+      { title: tf("重置 {0} 的历史模型选择", [agent.name]), confirmText: t("重置"), danger: true },
+    );
+    if (!accepted) return;
+    await run(`reset-model-selections:${agent.agent}`, "reset_gateway_model_selections", { agent: agent.agent }, t("重置历史模型选择"));
+  };
+  return (
+    <button aria-label={t("重置历史模型选择")} className="gw-icon-button" disabled={busy} onClick={() => void reset()} title={t("重置历史模型选择")} type="button">
+      <RotateCcw aria-hidden="true" className="h-4 w-4" />
+    </button>
   );
 }
 
@@ -464,14 +550,18 @@ function AgentDetail({
   run: Run;
   onSave: (next: BindingDraft) => void;
   onDisconnect: () => void;
-  /** 去供应商池（弹窗里是关掉弹窗再去）。 */
-  onManage: () => void;
+  /** 去对应 Agent 的供应商页管理（弹窗里是关掉弹窗再去）。 */
+  onManage: (agent?: string) => void;
 }) {
+  const { openImageSettings } = useContext(GatewayNavContext);
   // 「Agent 接入」页里 Claude Desktop 的绑定 id 是 `claude-desktop`；`claude` 是 Claude Code（命令行），
   // 两行都要能展开档位，但只有前者有本地启动器。
   const isClaude = agent.agent === "claude" || agent.agent === "claude-desktop";
   const [selecting, setSelecting] = useState(false);
+  /** 「挑选」弹层打开时排好的顺序：勾选只改勾，不让这一行跳到别处。 */
+  const [pickOrder, setPickOrder] = useState<string[] | null>(null);
   const [windowText, setWindowText] = useState(draft.contextWindow);
+  const [windowError, setWindowError] = useState("");
   // 通用 Agent 有的只能在自己界面里填 Key（如 Zed 存在钥匙串里）：给出地址和本 Agent 的网关 token 一键复制。
   const [copied, setCopied] = useState<"url" | "token" | null>(null);
   const token = payload?.gateway.bindings[agent.agent as GatewayAgentId]?.token ?? "";
@@ -482,8 +572,12 @@ function AgentDetail({
     }).catch(() => undefined);
   };
   const selectRef = useRef<HTMLButtonElement>(null);
-  useEffect(() => setWindowText(draft.contextWindow), [draft.contextWindow]);
-  const providers = (payload?.pool ?? []).filter(providerEnabled);
+  useEffect(() => {
+    setWindowText(draft.contextWindow);
+    setWindowError("");
+  }, [draft.contextWindow]);
+  const sortedProviders = enabledProvidersFirst((payload?.pool ?? []).filter(providerEnabled), (entry) => poolProviderOn(entry, draft.poolExclude));
+  const providers = keepListOrder(sortedProviders, (entry) => entry.id, selecting ? pickOrder : null).items;
   const used = agentPoolProviders(payload, draft.poolExclude);
   const groups = (payload?.groups ?? []).filter((group) => !group.disabled && group.members.length);
   const tiers: Array<[keyof BindingDraft, string]> = [
@@ -536,11 +630,14 @@ function AgentDetail({
             {used.length > 5 ? <span className="gw-avatar gw-avatar-more" data-size="sm">+{used.length - 5}</span> : null}
           </span>
         ) : null}
-        <button className="gw-secondary-button gw-set-line-button" onClick={() => setSelecting(!selecting)} ref={selectRef} type="button">
+        <button className="gw-secondary-button gw-set-line-button" onClick={() => {
+          if (!selecting) setPickOrder(sortedProviders.map((entry) => entry.id));
+          setSelecting(!selecting);
+        }} ref={selectRef} type="button">
           {t("挑选")}
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
-        <Floating anchorRef={selectRef} onClose={() => setSelecting(false)} open={selecting} width={300}>
+        <Floating anchorRef={selectRef} onClose={() => setSelecting(false)} open={selecting} width={440}>
           <div className="gw-select-list">
             <div className="gw-popover-heading">{t("给这个 Agent 用的供应商")}</div>
             {providers.map((entry) => {
@@ -554,15 +651,18 @@ function AgentDetail({
                     type="checkbox"
                   />
                   <Avatar baseUrl={entry.baseUrl} name={entry.name} size="sm" />
-                  <span>{maskAccountName(entry.name)}</span>
-                  <em>{entry.models.length}</em>
+                  <span className="gw-select-provider-info">
+                    <strong>{maskAccountName(entry.name)}</strong>
+                    <small>{providerRowSubtitle(entry, payload)}</small>
+                    <ProviderRowReadings entry={entry} />
+                  </span>
                 </label>
               );
             })}
-            {providers.length === 0 ? <div className="gw-empty">{t("供应商池是空的")}</div> : null}
-            <button className="gw-text-button gw-select-manage" onClick={() => { setSelecting(false); onManage(); }} type="button">
+            {providers.length === 0 ? <div className="gw-empty">{t("还没有可用的供应商")}</div> : null}
+            <button className="gw-text-button gw-select-manage" onClick={() => { setSelecting(false); onManage(agent.agent); }} type="button">
               <List className="h-3.5 w-3.5" />
-              {t("管理供应商池")}
+              {t("管理供应商")}
             </button>
           </div>
         </Floating>
@@ -573,12 +673,13 @@ function AgentDetail({
           className="gw-set-line-tiers"
           hint={t("在 /model 里切换的几档")}
           title={t("档位")}
-          tooltip={`${t("在 Claude Code 的")} /model ${t("里切换 opus · sonnet · haiku 档，各档用的模型在下面设置。")}`}
+          tooltip={tf("在 Claude Code 的 {0} 里切换 opus · sonnet · haiku 档，各档用的模型在下面设置。", ["/model"])}
         >
           {tiers.map(([key, label]) => (
             <TierPicker
               key={key}
               label={label}
+              onManageProviders={() => onManage(agent.agent)}
               onPick={(model) => onSave({ ...draft, [key]: model })}
               payload={payload}
               exclude={draft.poolExclude}
@@ -609,6 +710,38 @@ function AgentDetail({
             />
           </SetLine>
         ) : null}
+        {/* Codex 的上下文压缩（手动 /compact 与自动压缩）可单独用更便宜的模型（#3142）；不兼容、装不下或失败时回退原模型。 */}
+        {agent.agent === "codex" ? (
+          <SetLine hint={t("压缩上下文用；不指定时跟随当前模型")} title={t("压缩模型")} tooltip={t("Codex 压缩上下文（/compact 与自动压缩）的请求发给这个模型，普通对话仍用主模型。压缩模型不可用、协议不兼容、窗口装不下或上游拒绝时回退到原模型，请求日志里会标出来")}>
+            <TierPicker
+              emptyLabel={t("跟随当前模型")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              onPick={(model) => onSave({ ...draft, compactionModel: model })}
+              payload={payload}
+              value={draft.compactionModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "codex" && draft.compactionModel ? (
+          <SetLine hint={t("改发到压缩模型时用的推理强度")} title={t("压缩推理强度")}>
+            <AppSelect
+              disabled={busy !== null}
+              label={t("压缩推理强度")}
+              menuWidth={200}
+              onChange={(next) => onSave({ ...draft, compactionReasoningEffort: next })}
+              options={[
+                { value: "", label: t("沿用原请求") },
+                { value: "minimal", label: "minimal" },
+                { value: "low", label: "low" },
+                { value: "medium", label: "medium" },
+                { value: "high", label: "high" },
+              ]}
+              value={draft.compactionReasoningEffort}
+            />
+          </SetLine>
+        ) : null}
         {/* Codex「替我审批」固定请求 codex-auto-review：默认改写成主模型，可单独指定，避免落到 ChatGPT 订阅额度上（#2703）。 */}
         {agent.agent === "codex" ? (
           <SetLine hint={t("「替我审批」的请求发给它")} title={t("审批模型")} tooltip={t("Codex「替我审批」的请求（codex-auto-review）发给这个模型；同默认模型时按「未知模型名」规则处理")}>
@@ -620,6 +753,50 @@ function AgentDetail({
               payload={payload}
               value={draft.autoReviewModel}
             />
+          </SetLine>
+        ) : null}
+        {/* Codex 记忆提取与整合（#3718）：分别托管 config.toml 的 [memories].extract_model / consolidation_model 并严格路由，不静默回退。 */}
+        {agent.agent === "codex" ? (
+          <SetLine
+            hint={t("记忆提取用；不指定时保持 Codex 默认")}
+            title={t("记忆提取模型")}
+            tooltip={t("指定后自动管理 config.toml 中 [memories] 的 extract_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
+          >
+            <TierPicker
+              emptyLabel={t("不单独指定")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              memoryTarget={draft.memoryExtractTarget}
+              onPick={(model, target) => onSave({ ...draft, memoryExtractModel: model, memoryExtractTarget: target })}
+              payload={payload}
+              pinProvider
+              value={draft.memoryExtractModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "codex" ? (
+          <SetLine
+            hint={t("记忆整合用；不指定时保持 Codex 默认")}
+            title={t("记忆整合模型")}
+            tooltip={t("指定后自动管理 config.toml 中 [memories] 的 consolidation_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
+          >
+            <TierPicker
+              emptyLabel={t("不单独指定")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              memoryTarget={draft.memoryConsolidationTarget}
+              onPick={(model, target) => onSave({ ...draft, memoryConsolidationModel: model, memoryConsolidationTarget: target })}
+              payload={payload}
+              pinProvider
+              value={draft.memoryConsolidationModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "codex" && openImageSettings ? (
+          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
+            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
           </SetLine>
         ) : null}
         <SetLine hint={t("池里没有的模型名怎么处理")} title={t("未知模型名")}>
@@ -635,27 +812,44 @@ function AgentDetail({
             value={draft.unknownModel}
           />
         </SetLine>
-        {/* 窗口按模型在供应商池里填；这里只给池里没写窗口的模型兜底。 */}
-        <SetLine hint={t("供应商池里没写窗口的模型用这个")} title={t("默认窗口")} tooltip={t("供应商池里没写窗口的模型用这个；按模型的窗口在供应商池的详情里填")}>
+        {/* 窗口按模型在共享供应商里填；这里只给池里没写窗口的模型兜底。 */}
+        <SetLine
+          hint={windowError
+            ? <span className="gw-inline-error" role="alert">{windowError}</span>
+            : t("共享供应商里没写窗口的模型用这个")}
+          title={t("默认窗口")}
+          tooltip={t("共享供应商里没写窗口的模型用这个；按模型的窗口在共享供应商的详情里填")}
+        >
           <input
+            aria-invalid={Boolean(windowError) || undefined}
             aria-label={t("默认窗口")}
             className="gw-inline-input"
             onBlur={() => {
-              const parsed = parseContextWindow(windowText);
-              if (windowText !== draft.contextWindow && (parsed === null || (Number.isFinite(parsed) && parsed >= 1000))) onSave({ ...draft, contextWindow: windowText });
+              const trimmed = windowText.trim();
+              const parsed = parseContextWindow(trimmed);
+              if (trimmed && (parsed === null || !Number.isFinite(parsed) || parsed < 1000)) {
+                setWindowError(t("格式不对（例如 200000、200k 或 1M，至少 1000），已恢复原值"));
+                setWindowText(draft.contextWindow);
+                return;
+              }
+              setWindowError("");
+              if (trimmed !== draft.contextWindow) onSave({ ...draft, contextWindow: trimmed });
             }}
-            onChange={(event) => setWindowText(event.currentTarget.value)}
+            onChange={(event) => {
+              setWindowText(event.currentTarget.value);
+              if (windowError) setWindowError("");
+            }}
             placeholder={t("例如 200k")}
             value={windowText}
           />
         </SetLine>
         {isClaude ? (
           <SetLine hint={t("非 claude-* 模型名时也照常发送 effort")} title={t("强制启用推理强度")} tooltip={t("非 claude-* 模型名时 Claude Code 默认不发 effort，打开后照常发送。")}>
-            <Switch disabled={busy !== null} label={t("强制启用推理强度")} on={draft.claudeEnableEffort} onToggle={() => onSave({ ...draft, claudeEnableEffort: !draft.claudeEnableEffort })} />
+            <Switch pending={busy !== null} label={t("强制启用推理强度")} on={draft.claudeEnableEffort} onToggle={() => onSave({ ...draft, claudeEnableEffort: !draft.claudeEnableEffort })} />
           </SetLine>
         ) : null}
         <SetLine hint={t("新加的供应商默认给这个 Agent 用")} title={t("添加供应商时自动加入")} tooltip={t("关掉后，新添加的供应商默认不给这个 Agent 用；添加时仍可手动勾选。")}>
-          <Switch disabled={busy !== null} label={t("添加供应商时自动加入")} on={draft.autoJoinProviders} onToggle={() => onSave({ ...draft, autoJoinProviders: !draft.autoJoinProviders })} />
+          <Switch pending={busy !== null} label={t("添加供应商时自动加入")} on={draft.autoJoinProviders} onToggle={() => onSave({ ...draft, autoJoinProviders: !draft.autoJoinProviders })} />
         </SetLine>
       </details>
       <div className="gw-detail-row gw-detail-foot">
@@ -709,7 +903,7 @@ function AgentDiagnostics({ agent, helperRunning }: { agent: GatewayAgentView; h
     : "";
   const pending = presentation.tone === "pending"
     ? diagnostics?.state === "awaitingTraffic"
-      ? t("配置已指向网关；尚未观察到请求，请在 Agent 里发送一条消息。")
+      ? t("配置已指向本地服务；尚未观察到请求，请在 Agent 里发送一条消息。")
       : t("尚无足够信息确认请求路径。")
     : "";
   return (
@@ -732,7 +926,7 @@ function AgentDiagnostics({ agent, helperRunning }: { agent: GatewayAgentView; h
             </div>
             {diagnostics.recentError ? (
               <p className="gw-agent-diagnostic-error">
-                {tf("最近一次网关错误：{0}", [`${t(diagnosticErrorLabel(diagnostics.recentError.kind))}${diagnostics.recentError.status ? ` · HTTP ${diagnostics.recentError.status}` : ""}`])}
+                {tf("最近一次本地服务错误：{0}", [`${t(diagnosticErrorLabel(diagnostics.recentError.kind))}${diagnostics.recentError.status ? ` · HTTP ${diagnostics.recentError.status}` : ""}`])}
               </p>
             ) : null}
             {diagnostics.configEvidence.length ? (
@@ -815,7 +1009,8 @@ export function Floating({
   useEscapeLayer(open, onClose);
   if (!open || !position) return null;
   return createPortal(
-    <div className={`gw-popover gw-portal ${className}`} ref={panelRef} style={position}>
+    // 挂在 body 上、在弹窗外：标成模态浮层，外层弹窗的焦点圈在它打开时让出焦点（不然点进搜索框会被拉回弹窗）。
+    <div aria-modal="true" className={`gw-popover gw-portal ${className}`} ref={panelRef} role="dialog" style={position}>
       {children}
     </div>,
     document.body,
@@ -828,16 +1023,20 @@ export function ModelList({
   payload,
   exclude,
   selectedModel,
+  selectedModelSelection,
   head,
   skipGroup,
   onPick,
   own,
   ownAgent,
   onPickOwn,
+  onManageProviders,
+  pinProvider = false,
 }: {
   payload: GatewayPayload | null;
   exclude: string[];
   selectedModel: string;
+  selectedModelSelection?: DefaultModelSelection | null;
   head?: ReactNode;
   skipGroup?: string;
   onPick: (item: PickerItem) => void;
@@ -845,6 +1044,9 @@ export function ModelList({
   /** Agent 的显示名，自带模型的说明里用。 */
   ownAgent?: string;
   onPickOwn?: (item: PickerItem) => void;
+  /** 供应商为空时的快捷跳转回调。 */
+  onManageProviders?: () => void;
+  pinProvider?: boolean;
 }) {
   const nav = useContext(GatewayNavContext);
   const [query, updateQuery] = useState("");
@@ -881,8 +1083,7 @@ export function ModelList({
   const sections = useMemo(() => {
     const ownSection = ownPickerSection(ownList, query, avatarOf);
     const all = withOwnSection(pickerSections(payload, query, avatarOf, exclude, skipGroup, sectionOnly, Boolean(ownSection && (!sectionOnly || sectionOnly === "own"))), ownSection);
-    // custom 已在生成时限定目标供应商。
-    if (sectionOnly) return all.filter((section) => section.key === sectionOnly || section.key === "custom");
+    if (sectionOnly) return all.filter((section) => section.key === sectionOnly);
     if (!favoritesOnly) return all;
     // 收藏的是池里的模型；Agent 自带的同名模型不算。
     return all
@@ -890,6 +1091,19 @@ export function ModelList({
       .map((section) => ({ ...section, items: section.items.filter((item) => isFavoriteModel(favorites, item.model, payload)) }))
       .filter((section) => section.items.length);
   }, [payload, query, exclude, favoritesOnly, sectionOnly, favorites, skipGroup, ownList]);
+  const displaySections = useMemo<PickerSection[]>(() => {
+    const current = selectedModel.trim();
+    if (pinProvider && !favoritesOnly && !sectionOnly && !query.trim() && current && modelDisplay(payload, current, exclude).auto &&
+        !sections.some((section) => section.items.some((item) => !item.direct && item.model.toLowerCase() === current.toLowerCase()))) {
+      return [{
+        key: "current",
+        title: t("当前选择"),
+        avatar: "",
+        items: [{ model: current, label: modelDisplay(payload, current, exclude).title, sub: t("按共享供应商顺序尝试"), avatar: "" }],
+      }, ...sections];
+    }
+    return sections;
+  }, [sections, selectedModel, pinProvider, favoritesOnly, sectionOnly, query, payload, exclude]);
   const toggleFavorite = (model: string) => {
     const next = toggleFavoriteModel(favorites, model, payload);
     setFavorites(next);
@@ -905,113 +1119,206 @@ export function ModelList({
     if (listRef.current) listRef.current.scrollTop = 0;
   };
   const isSelected = (item: PickerItem) => {
-    const current = item.direct ? ownList?.current ?? "" : selectedModel;
-    return Boolean(current) && item.model.toLowerCase() === current.toLowerCase();
+    const current = item.direct ? ownList?.current ?? "" : modelSlugFromRowName(selectedModel);
+    if (!item.direct && selectedModelSelection && current.toLowerCase() ===
+        `${selectedModelSelection.providerId}/${modelSlugFromRowName(selectedModelSelection.upstreamModel)}`.toLowerCase()) {
+      return !selectedModelSelection.providerRemoved
+        && item.defaultModelSelection?.providerId === selectedModelSelection.providerId
+        && modelSlugFromRowName(item.defaultModelSelection.upstreamModel).toLowerCase() === modelSlugFromRowName(selectedModelSelection.upstreamModel).toLowerCase()
+        && item.defaultModelSelection.providerSource === selectedModelSelection.providerSource;
+    }
+    const model = item.direct ? item.model : modelSlugFromRowName(item.model);
+    const providerModel = item.direct ? item.providerModel : item.providerModel && modelSlugFromRowName(item.providerModel);
+    return Boolean(current) && (model.toLowerCase() === current.toLowerCase() ||
+      Boolean(providerModel && qualifiedProvider(payload, current, exclude) && providerModel.toLowerCase() === current.toLowerCase()));
   };
   const choose = (item: PickerItem) => (item.direct && onPickOwn ? onPickOwn(item) : onPick(item));
+  // 当前选中的模型在哪一组：那一组默认展开；选中的在共享供应商里时，Agent 自带（直连）那组默认折叠（#3263）。
+  const selectedSection = displaySections.find((section) => section.items.some(isSelected))?.key;
+  const expandedByDefault = (key: string) => {
+    if (selectedSection && key === selectedSection) return true;
+    if (key === "own" && selectedSection) return false;
+    return !key.startsWith("provider:");
+  };
 
   const filters = useMemo(
     () => withOwnSection(pickerSections(payload, "", avatarOf, exclude, skipGroup), ownPickerSection(ownList, "", avatarOf)).filter((section) => section.key !== "custom"),
     [payload, exclude, skipGroup, ownList],
   );
-  const total = sections.reduce((sum, section) => sum + section.items.length, 0);
-  const customCount = sections.find((section) => section.key === "custom")?.items.length ?? 0;
+  const total = displaySections.reduce((sum, section) => sum + section.items.length, 0);
 
-  // 排版：搜索 + 一排横向筛选在上；列表每个模型两行（模型名 / 供应商）；「默认」「断开」这类操作在底部。
+  // 排版：左侧竖排图标栏（收藏 / 全部 / 各供应商，右侧蓝条标出当前项）；
+  // 右侧上方搜索框（聚焦底线高亮）+ 模型列表；「用默认」这类操作仍在底部。
   return (
-    <div className="gw-mp">
-      <div className="gw-mp-top">
-        <label className="gw-mp-search">
-          <Search className="h-4 w-4" />
-          <input autoFocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("筛选，或输入任意模型 ID…")} value={query} />
-          <em>{customCount ? tf("{0} 个自定义候选", [customCount]) : tf("{0} 个", [total])}</em>
-        </label>
-        <div className="gw-mp-filters" onFocus={(event) => event.target.scrollIntoView({ block: "nearest", inline: "nearest" })}>
-          <button aria-pressed={scope === "all"} data-active={scope === "all"} onClick={() => { setScope("all"); setQuery(""); if (listRef.current) listRef.current.scrollTop = 0; }} type="button">{t("全部")}</button>
-          <button aria-pressed={favoritesOnly} data-active={favoritesOnly} onClick={() => pickScope("favorites")} type="button"><Star className="h-3 w-3" />{t("收藏")}</button>
-          {filters.map((section) => (
-            <button aria-pressed={sectionOnly === section.key} data-active={sectionOnly === section.key} key={section.key} onClick={() => pickScope({ section: section.key })} title={section.key === "group" || section.key === "auto" ? t(section.title) : section.title} type="button">
-              {section.key === "group" ? <Waypoints className="h-3 w-3" /> : section.key === "auto" ? <Shuffle className="h-3 w-3" /> : <Avatar baseUrl={providersBySection.get(section.key)?.baseUrl} name={providersBySection.get(section.key)?.name ?? section.title} size="sm" />}
-              <span>{section.key === "group" || section.key === "auto" ? t(section.title) : section.title.split(" · ")[0]}</span>
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="gw-mp-list" ref={listRef}>
-        {sections.length === 0 ? (
-          <div className="gw-empty">
-            {favoritesOnly ? t("还没有收藏的模型，点模型右侧的星标收藏。") : payload?.pool.length ? t("没有匹配的模型") : t("供应商池是空的，先到「供应商」里添加。")}
-          </div>
-        ) : null}
-        {sections.map((section) => {
-          const provider = providersBySection.get(section.key);
-          const expanded = searching ? !closedSearchSections.includes(section.key) : openSections[section.key] ?? !section.key.startsWith("provider:");
+    <div className="gw-mp" data-scoped={sectionOnly ? "true" : undefined}>
+      <nav aria-label={t("供应商")} className="gw-mp-rail">
+        <button
+          aria-label={t("收藏")}
+          aria-pressed={favoritesOnly}
+          className="gw-mp-rail-btn gw-mp-rail-star"
+          data-active={favoritesOnly}
+          onClick={() => pickScope("favorites")}
+          title={t("收藏")}
+          type="button"
+        >
+          <Star className="h-4 w-4" />
+        </button>
+        <button
+          aria-label={t("全部")}
+          aria-pressed={scope === "all"}
+          className="gw-mp-rail-btn"
+          data-active={scope === "all"}
+          onClick={() => { setScope("all"); setQuery(""); if (listRef.current) listRef.current.scrollTop = 0; }}
+          title={t("全部")}
+          type="button"
+        >
+          <LayoutGrid className="h-4 w-4" />
+        </button>
+        {filters.length ? <span aria-hidden="true" className="gw-mp-rail-sep" /> : null}
+        {filters.map((section) => {
+          const label = section.key === "group" || section.key === "auto" ? t(section.title) : section.title;
+          const active = sectionOnly === section.key;
           return (
-          <section className="gw-mp-section" data-section={section.key} key={section.key}>
-            <div className="gw-mp-heading">
-              <button
-                aria-expanded={expanded}
-                className="gw-mp-heading-toggle"
-                onClick={() => {
-                  if (searching) {
-                    setClosedSearchSections((current) => expanded ? [...current, section.key] : current.filter((key) => key !== section.key));
-                  } else {
-                    setOpenSections((current) => ({ ...current, [section.key]: !expanded }));
-                  }
-                }}
-                type="button"
-              >
-                <ChevronRight aria-hidden="true" className="gw-mp-heading-arrow h-3.5 w-3.5" data-open={expanded} />
-                {section.key === "group" ? <Waypoints className="h-3.5 w-3.5" /> : section.key === "auto" ? <Shuffle className="h-3.5 w-3.5" /> : section.key === "custom" ? null : <Avatar baseUrl={provider?.baseUrl} name={provider?.name ?? section.title} size="sm" />}
-                <span className="gw-mp-heading-name">{section.key === "group" || section.key === "custom" || section.key === "auto" ? t(section.title) : section.title}</span>
-                <em>{section.items.length}</em>
-              </button>
-              {section.key === "group" && nav.openModelGroups ? (
-                <button className="gw-mp-manage" onClick={nav.openModelGroups} type="button">{t("管理")}</button>
-              ) : null}
-            </div>
-            {expanded ? section.items.map((item) => {
-              const selected = isSelected(item);
-              const favorite = isFavoriteModel(favorites, item.model, payload);
-              return (
-                <div
-                  aria-selected={selected}
-                  className="gw-mp-item"
-                  data-direct={item.direct ? true : undefined}
-                  data-selected={selected}
-                  key={item.model}
-                  onClick={() => choose(item)}
-                  onKeyDown={(event) => { if (event.key === "Enter" && event.target === event.currentTarget) choose(item); }}
-                  role="option"
-                  tabIndex={0}
-                >
-                  <span className="gw-mp-text">
-                    <strong title={item.model.startsWith(GROUP_MODEL_PREFIX) ? item.sub : item.model}>{item.label}</strong>
-                    {item.custom ? <small>{item.sub} · {t("自定义模型 ID")}</small> : item.sub && item.sub !== section.title ? <small>{item.sub}</small> : null}
-                  </span>
-                  {item.direct ? (
-                    <em className="gw-mp-direct" title={tf("{0} 用自己的登录或 Key 直接向 {1} 要这个模型，不经 Codex++。选它会断开 Codex++ 并还原接入前的设置。", [ownAgent ?? "Agent", item.direct])}>
-                      {t("直连，不经 Codex++")}
-                    </em>
-                  ) : null}
-                  {item.direct ? null : <button
-                    aria-label={favorite ? t("取消收藏") : t("收藏")}
-                    className="gw-mp-star"
-                    data-on={favorite}
-                    onClick={(event) => { event.stopPropagation(); toggleFavorite(item.model); }}
-                    type="button"
-                  >
-                    <Star className="h-3.5 w-3.5" />
-                  </button>}
-                  {selected ? <Check className="gw-mp-check h-4 w-4" /> : null}
-                </div>
-              );
-            }) : null}
-          </section>
+            <button
+              aria-label={label}
+              aria-pressed={active}
+              className="gw-mp-rail-btn"
+              data-active={active}
+              key={section.key}
+              onClick={() => pickScope({ section: section.key })}
+              title={label}
+              type="button"
+            >
+              {section.key === "group"
+                ? <Waypoints className="h-4 w-4" />
+                : section.key === "auto"
+                  ? <Shuffle className="h-4 w-4" />
+                  : <Avatar baseUrl={providersBySection.get(section.key)?.baseUrl} name={providersBySection.get(section.key)?.name ?? section.title} size="sm" />}
+            </button>
           );
         })}
+      </nav>
+      <div className="gw-mp-main">
+        <div className="gw-mp-top">
+          <label className="gw-mp-search">
+            <Search className="h-4 w-4" />
+            <input
+              autoFocus
+              onChange={(event) => setQuery(event.currentTarget.value)}
+              onKeyDown={(event) => {
+                // ↓ 从搜索框进到列表的第一个模型。
+                if (event.key === "ArrowDown" && listRef.current && moveOptionFocus(listRef.current, "Home")) event.preventDefault();
+              }}
+              placeholder={t("搜索模型")}
+              value={query}
+            />
+            <em>{tf("{0} 个", [total])}</em>
+          </label>
+        </div>
+        <div className="gw-mp-list" onKeyDown={(event) => { if (moveOptionFocus(event.currentTarget, event.key)) event.preventDefault(); }} ref={listRef}>
+          {displaySections.length === 0 ? (
+            <div className="gw-empty">
+              {favoritesOnly ? t("还没有收藏的模型，点模型右侧的星标收藏。") : payload?.pool.length ? t("未找到模型") : (
+                <>
+                  <span>{t("还没有可用的供应商，请先到对应 Agent 的「供应商」页添加。")}</span>
+                  {onManageProviders ? (
+                    <button className="cx-secondary" onClick={onManageProviders} type="button">{t("前往添加供应商")}</button>
+                  ) : null}
+                </>
+              )}
+            </div>
+          ) : null}
+          {displaySections.map((section) => {
+            const provider = providersBySection.get(section.key);
+            const singleScope = sectionOnly === section.key;
+            const expanded = singleScope || (searching ? !closedSearchSections.includes(section.key) : openSections[section.key] ?? expandedByDefault(section.key));
+            const titleText = section.key === "group" || section.key === "custom" || section.key === "auto" || section.key === "current" ? t(section.title) : section.title;
+            return (
+            <section className="gw-mp-section" data-section={section.key} key={section.key}>
+              <div className="gw-mp-heading">
+                {singleScope ? (
+                  <div className="gw-mp-heading-static">
+                    <span className="gw-mp-heading-name">{titleText}</span>
+                    <em>{section.items.length}</em>
+                  </div>
+                ) : (
+                  <button
+                    aria-expanded={expanded}
+                    className="gw-mp-heading-toggle"
+                    onClick={() => {
+                      if (searching) {
+                        setClosedSearchSections((current) => expanded ? [...current, section.key] : current.filter((key) => key !== section.key));
+                      } else {
+                        setOpenSections((current) => ({ ...current, [section.key]: !expanded }));
+                      }
+                    }}
+                    type="button"
+                  >
+                    <ChevronRight aria-hidden="true" className="gw-mp-heading-arrow h-3.5 w-3.5" data-open={expanded} />
+                    {section.key === "group" ? <Waypoints className="h-3.5 w-3.5" /> : section.key === "auto" || section.key === "current" ? <Shuffle className="h-3.5 w-3.5" /> : section.key === "custom" ? null : <Avatar baseUrl={provider?.baseUrl} name={provider?.name ?? section.title} size="sm" />}
+                    <span className="gw-mp-heading-name">{titleText}</span>
+                    <em>{section.items.length}</em>
+                  </button>
+                )}
+                {section.key === "group" && nav.openModelGroups ? (
+                  <button className="gw-mp-manage" onClick={nav.openModelGroups} type="button">{t("管理")}</button>
+                ) : null}
+              </div>
+              {expanded ? <div aria-label={titleText} role="listbox">{section.items.map((item) => {
+                const selected = isSelected(item);
+                const favorite = isFavoriteModel(favorites, item.model, payload);
+                const candidate = item.providerModel ?? (item.custom ? item.model : "");
+                const ambiguous = Boolean(pinProvider && candidate && (
+                  candidate.toLowerCase().startsWith(GROUP_MODEL_PREFIX) ||
+                  candidate.includes("*") ||
+                  servingProviders(payload, candidate, exclude).length
+                ));
+                return (
+                  <div
+                    aria-selected={selected}
+                    aria-disabled={ambiguous || undefined}
+                    className="gw-mp-item"
+                    data-direct={item.direct ? true : undefined}
+                    data-selected={selected}
+                    key={item.model}
+                    onClick={() => { if (!ambiguous) choose(item); }}
+                    onKeyDown={(event) => {
+                      if ((event.key === "Enter" || event.key === " ") && event.target === event.currentTarget && !ambiguous) {
+                        event.preventDefault?.();
+                        choose(item);
+                      }
+                    }}
+                    role="option"
+                    tabIndex={0}
+                  >
+                    <span className="gw-mp-text">
+                      <strong title={item.model.startsWith(GROUP_MODEL_PREFIX) ? item.sub : item.model}>{item.label}</strong>
+                      {ambiguous ? <small>{t("模型 ID 与已有模型名冲突，无法固定到此供应商")}</small> : item.sub && item.sub !== section.title ? <small>{section.key === "current" ? t(item.sub) : item.sub}</small> : null}
+                    </span>
+                    {item.direct ? (
+                      <em className="gw-mp-direct" title={tf("{0} 用自己的登录或 Key 直接向 {1} 要这个模型，不经 Codex++。选它会断开 Codex++ 并还原接入前的设置。", [ownAgent ?? "Agent", item.direct])}>
+                        {t("直连，不经 Codex++")}
+                      </em>
+                    ) : null}
+                    {item.direct ? null : <button
+                      aria-label={favorite ? t("取消收藏") : t("收藏")}
+                      className="gw-mp-star"
+                      data-on={favorite}
+                      onClick={(event) => { event.stopPropagation(); toggleFavorite(item.model); }}
+                      type="button"
+                    >
+                      <Star className="h-3.5 w-3.5" />
+                    </button>}
+                    {selected ? <Check className="gw-mp-check h-4 w-4" /> : null}
+                  </div>
+                );
+              })}</div> : null}
+            </section>
+            );
+          })}
+        </div>
+        {head ? <div className="gw-mp-foot">{head}</div> : null}
       </div>
-      {head ? <div className="gw-mp-foot">{head}</div> : null}
     </div>
   );
 }
@@ -1023,9 +1330,9 @@ function withOwnSection(sections: PickerSection[], own: PickerSection | null): P
   return custom < 0 ? [...sections, own] : [...sections.slice(0, custom), own, ...sections.slice(custom)];
 }
 
-/** 一项生图选项的显示名：「ChatGPT Pro · gpt-image」。 */
+/** 一项生图选项的显示名：「ChatGPT Pro · GPT Image」。 */
 function imageOptionLabel(option: ImageOption): string {
-  return `${maskAccountName(shortProviderName(option.providerName))} · ${option.model}`;
+  return `${maskAccountName(shortProviderName(option.providerName))} · ${imageModelLabel(option.model, option.vendorPicks)}`;
 }
 
 /** Agent 详情里的「生图模型」：这个 Agent 的生图请求经网关发给谁。 */
@@ -1065,10 +1372,10 @@ function ImageModelRow({ agent, payload, busy, run }: { agent: string; payload: 
         <SetLine
           hint={t("上游只给图片链接时，下载下来再交给 Codex")}
           title={t("图片链接转成图片数据")}
-          tooltip={t("上游只返回图片链接时，网关把图下载下来转成图片数据再交给 Agent（Codex 只认图片数据）。关掉后原样转发链接。")}
+          tooltip={t("上游只返回图片链接时，本地服务把图下载下来转成图片数据再交给 Agent（Codex 只认图片数据）。关掉后原样转发链接。")}
         >
           <Switch
-            disabled={busy !== null}
+            pending={busy !== null}
             label={t("图片链接转成图片数据")}
             on={inlineUrls}
             onToggle={() => void run(`image-inline:${agent}`, "save_gateway_image_inline", { agent, enabled: !inlineUrls }, t("保存生图选项"), true)}
@@ -1088,10 +1395,10 @@ function OwnModelsRow({ agent, payload, busy, run }: { agent: GatewayAgentView; 
     <SetLine
       hint={tf("直连 {0} · {1} 个，不经 Codex++", [own.vendor, String(own.models.length)])}
       title={tf("显示 {0} 自带的模型", [agent.name])}
-      tooltip={tf("{0} 用自己的登录或 Key 直接向 {1} 要的模型，不经 Codex++。关掉后模型下拉只列网关的模型；{0} 现在用着的那个照样显示。", [agent.name, own.vendor])}
+      tooltip={tf("{0} 用自己的登录或 Key 直接向 {1} 要的模型，不经 Codex++。关掉后模型下拉只列本地服务的模型；{0} 现在用着的那个照样显示。", [agent.name, own.vendor])}
     >
       <Switch
-        disabled={busy !== null}
+        pending={busy !== null}
         label={tf("在模型下拉里显示 {0} 自带的模型", [agent.name])}
         on={shown}
         onToggle={() => void run(`own-shown:${agent.agent}`, "save_gateway_own_models_shown", { agent: agent.agent, shown: !shown }, t("保存自带模型的显示设置"), true)}
@@ -1111,41 +1418,117 @@ async function persistFavorites(models: string[]) {
 }
 
 /** Agent 行右侧的模型下拉。 */
+/**
+ * 只有模型选择器的一个 Agent：别的页面（Desktop 增强页）用来选这个 Agent 的默认模型，和「Agent 接入」那一行同一个下拉、同一套保存。
+ * 选完即接入（与 Agent 接入页一致）；Agent 自带的模型不在这里切（那要先断开还原，去 Agent 接入页做）。
+ */
+export function AgentModelPicker({ agentId, payload, hiddenProviders, busy, run, notify }: {
+  agentId: GatewayAgentId;
+  payload: GatewayPayload | null;
+  /** 页面上隐藏了的供应商：候选里不列它们的模型（仍能路由，已选的照常显示）。 */
+  hiddenProviders?: string[];
+  busy: string | null;
+  run: Run;
+  notify: Notify;
+}) {
+  payload = payloadForAgent(payload, agentId);
+  const agent = payload?.agents.find((item) => item.agent === agentId);
+  const binding = payload?.gateway.bindings[agentId];
+  const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
+  const [open, setOpen] = useState(false);
+  const bindingKey = JSON.stringify(binding ?? null);
+  useEffect(() => {
+    setDraft(draftFromBinding(binding));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [bindingKey]);
+  if (!agent) return null;
+  const connected = agent.enabled;
+  const pick = async (item: PickerItem) => {
+    setOpen(false);
+    const next = { ...draft, model: item.providerModel ?? item.model };
+    const error = validateDraft(next, payload, connected ? binding?.model : undefined, null);
+    if (error) {
+      void notify(t("还不能接入"), t(error), "warning");
+      return;
+    }
+    setDraft(next);
+    const saved = await run(`save:${agentId}`, "save_gateway_binding", { agent: agentId, binding: bindingFromDraft(next, binding, item) }, t("保存本地服务绑定"), connected);
+    if (!saved) setDraft(draft);
+  };
+  return (
+    <ModelPicker
+      agent={agent}
+      connected={connected}
+      draft={draft}
+      hiddenProviders={hiddenProviders}
+      onOpenChange={(next) => { if (busy === null || !next) setOpen(next); }}
+      onPick={(item) => void pick(item)}
+      open={open}
+      payload={payload}
+    />
+  );
+}
+
 function ModelPicker({
   agent,
   payload,
   draft,
+  hiddenProviders,
   connected,
   open,
   onOpenChange,
   onPick,
   onPickOwn,
   onDisconnect,
+  onManageProviders,
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
   draft: BindingDraft;
+  hiddenProviders?: string[];
   connected: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onPick: (item: PickerItem) => void;
-  onPickOwn: (item: PickerItem) => void;
-  onDisconnect: () => void;
+  onPickOwn?: (item: PickerItem) => void;
+  onDisconnect?: () => void;
+  onManageProviders?: () => void;
 }) {
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const inactive = disabledGroup(payload, draft.model);
-  const effectiveModel = connected && inactive ? agent.defaultModel : draft.model;
-  const display = inactive && connected && !effectiveModel
+  // 候选只列页面上看得见的供应商；判断已选模型能不能用仍按真实的排除名单。
+  const listExclude = hiddenProviders?.length ? [...draft.poolExclude, ...hiddenProviders] : draft.poolExclude;
+  const selection = payload?.gateway.bindings[agent.agent as GatewayAgentId]?.defaultModelSelection;
+  const inactive = disabledGroup(payload, draft.model, selection);
+  const original = modelDisplay(payload, draft.model, draft.poolExclude, selection);
+  const selectionProvider = selection && payload?.pool.find((entry) => entry.id === selection.providerId);
+  const unavailable = agent.defaultSelectionStatus
+    ? agent.defaultSelectionStatus === "fallback"
+    : original.issue === "unavailable"
+      && (!selectionProvider || !providerEnabled(selectionProvider) || draft.poolExclude.includes(selectionProvider.id) || selection?.providerRemoved);
+  const effectiveModel = connected ? agent.defaultModel : draft.model;
+  const effectiveSelection = unavailable ? null : selection;
+  const baseDisplay = connected && !effectiveModel
     ? { title: "", sub: "", group: false }
-    : modelDisplay(payload, effectiveModel, draft.poolExclude);
+    : connected && agent.defaultModelDiffers && agent.defaultSelectionStatus !== "invalid" && !effectiveModel.startsWith("group/")
+      ? { title: effectiveModel, sub: "", group: false }
+    : modelDisplay(payload, effectiveModel, draft.poolExclude, effectiveSelection);
+  const display = connected && agent.defaultSelectionStatus === "invalid"
+    ? { ...baseDisplay, issue: "invalid" as const }
+    : connected && agent.defaultSelectionStatus === "available"
+      ? { ...baseDisplay, issue: undefined }
+      : baseDisplay;
   const inactiveHint = inactive && connected
-    ? tf("原模型组「{0}」已停用，当前使用 {1}", [inactive.name, display.title || t("未设置")])
+    ? tf("原模型组「{0}」已停用，本地服务默认回退为 {1}", [inactive.name, display.title || t("未设置")])
+    : unavailable && connected
+      ? tf("原默认模型「{0}」不可用，本地服务默认回退为 {1}", [original.title, display.title || t("未设置")])
     : undefined;
   // 没接入、Agent 用着自带的某个模型：按钮上显示它（直连）。
   const own = connected ? null : ownCurrent(agent);
   const showDefault = !connected && !draft.model && !own;
-  const selectedModel = connected || draft.model ? effectiveModel.trim() || agentModels(payload, draft.poolExclude)[0] || "" : "";
-  const head = (
+  const selectedModel = connected && agent.defaultModelDiffers && !effectiveModel.startsWith("group/")
+    ? ""
+    : connected || draft.model ? effectiveModel.trim() || (connected ? "" : agentModels(payload, draft.poolExclude)[0] || "") : "";
+  const head = onDisconnect ? (
     <>
       {/* 用默认 = 断开网关并还原接入前的配置，只放这一个入口。 */}
       <button
@@ -1160,7 +1543,7 @@ function ModelPicker({
         {!connected && !own ? <Check className="h-3.5 w-3.5" /> : null}
       </button>
     </>
-  );
+  ) : undefined;
   return (
     <div className="gw-picker">
       <button aria-expanded={open} aria-haspopup="listbox" className="gw-picker-button" onClick={() => onOpenChange(!open)} ref={buttonRef} title={inactiveHint} type="button">
@@ -1173,16 +1556,19 @@ function ModelPicker({
         {inactiveHint ? <AlertTriangle aria-label={inactiveHint} className="h-3.5 w-3.5" role="img" /> : null}
         <ChevronDown className="h-3.5 w-3.5" />
       </button>
-      <Floating anchorRef={buttonRef} className="gw-model-popover" minHeight={180} onClose={() => onOpenChange(false)} open={open} width={560}>
+      <Floating anchorRef={buttonRef} className="gw-model-popover" minHeight={180} onClose={() => onOpenChange(false)} open={open} width={440}>
         <ModelList
-          exclude={draft.poolExclude}
+          exclude={listExclude}
           head={head}
+          onManageProviders={onManageProviders ? () => { onOpenChange(false); onManageProviders(); } : undefined}
           onPick={onPick}
           onPickOwn={onPickOwn}
-          own={visibleOwnModels(agent, payload)}
+          own={onPickOwn ? visibleOwnModels(agent, payload) : null}
           ownAgent={agent.name}
           payload={payload}
+          pinProvider
           selectedModel={selectedModel}
+          selectedModelSelection={effectiveSelection}
         />
       </Floating>
     </div>
@@ -1204,23 +1590,42 @@ function TierPicker({
   payload,
   exclude,
   onPick,
+  onManageProviders,
   emptyLabel,
   inactiveBlocksRequest = false,
+  pinProvider = false,
+  memoryTarget,
 }: {
   label: string;
   value: string;
   payload: GatewayPayload | null;
   exclude: string[];
-  onPick: (model: string) => void;
+  onPick: (model: string, target?: MemoryTarget) => void;
+  memoryTarget?: MemoryTarget;
+  onManageProviders?: () => void;
   /** 没选时显示的文字；默认「同默认模型」。 */
   emptyLabel?: string;
   inactiveBlocksRequest?: boolean;
+  /** 选供应商下的模型时始终固定为 `<供应商 id>/<模型>`，并在按钮上显示供应商名。 */
+  pinProvider?: boolean;
 }) {
   const empty = emptyLabel ?? t("同默认模型");
   const [open, setOpen] = useState(false);
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const display = value ? modelDisplay(payload, value, exclude) : null;
-  const inactive = disabledGroup(payload, value);
+  const selection = memoryTarget?.kind === "provider" ? memoryTarget : undefined;
+  const display = value ? modelDisplay(payload, value, exclude, selection) : null;
+  const inactive = disabledGroup(payload, value, selection);
+  const unavailable = Boolean(pinProvider && value && !inactive && !strictTargetAvailable(payload, value, exclude, memoryTarget));
+  const buttonText = display
+    ? pinProvider && !display.group && !display.auto && display.sub
+      ? `${display.title} · ${display.sub}`
+      : display.title
+    : empty;
+  const buttonTitle = inactive
+    ? tf(inactiveBlocksRequest ? "模型组「{0}」已停用，请选择其他模型" : "模型组「{0}」已停用，当前使用默认模型", [inactive.name])
+    : unavailable
+      ? t("所选供应商或模型当前不可用，请求将直接报错，请重新选择")
+      : undefined;
   const head = (
     <button className="gw-mp-action" data-active={!value} onClick={() => { setOpen(false); onPick(""); }} title={t("跟随这一行选的模型")} type="button">
       <span className="gw-tier-default">=</span>
@@ -1230,10 +1635,10 @@ function TierPicker({
   );
   return (
     <>
-      <button aria-expanded={open} className="gw-tier-button" onClick={() => setOpen(!open)} ref={buttonRef} title={inactive ? tf(inactiveBlocksRequest ? "模型组「{0}」已停用，请选择其他模型" : "模型组「{0}」已停用，当前使用默认模型", [inactive.name]) : undefined} type="button">
+      <button aria-expanded={open} className="gw-tier-button" onClick={() => setOpen(!open)} ref={buttonRef} title={buttonTitle} type="button">
         {label ? <em>{label}</em> : null}
         {display ? <ModelViewGlyph view={display} /> : null}
-        <span>{display ? display.title : empty}{inactive ? ` · ${t("已停用")}` : ""}</span>
+        <span>{buttonText}{inactive ? ` · ${t("已停用")}` : unavailable ? ` · ${t("已不可用")}` : ""}</span>
         {display ? <AutoTag view={display} /> : null}
         <ChevronDown className="h-3.5 w-3.5" />
       </button>
@@ -1241,11 +1646,14 @@ function TierPicker({
         <ModelList
           exclude={exclude}
           head={head}
+          onManageProviders={onManageProviders ? () => { setOpen(false); onManageProviders(); } : undefined}
           onPick={(item) => {
             setOpen(false);
-            onPick(item.model);
+            if (pinProvider) onPick(item.providerModel ?? item.model, memoryTargetFromPicker(item, memoryTarget));
+            else onPick(item.model);
           }}
           payload={payload}
+          selectedModelSelection={selection}
           selectedModel={value}
         />
       </Floating>

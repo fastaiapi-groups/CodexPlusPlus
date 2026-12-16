@@ -647,6 +647,130 @@ pub fn launch_installer(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+// ---- 上游接口兼容层（2026-12-16 同步上游 2.9.13 时加入）----
+// 上游新增了 GitHub 下载镜像、SHA256SUMS 校验与 Beta 通道。FastAiApi 发行只走官网签名清单，
+// 这里只提供同名接口给上游调用方：通道与镜像参数一律忽略，下载来源和完整性仍由签名清单决定。
+
+/// 更新通道。FastAiApi 官网只发布稳定版，`Beta` 与 `Stable` 走同一份签名清单。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl UpdateChannel {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "beta" | "prerelease" => Self::Beta,
+            _ => Self::Stable,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+}
+
+/// 下载选项。FastAiApi 安装包只能从官网下载，`download_mirror` 不参与下载。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateDownloadOptions {
+    pub download_mirror: Option<String>,
+}
+
+/// 通道参数被忽略：始终检查官网签名清单。
+pub async fn check_for_update_with_channel(
+    current_version: &str,
+    _channel: UpdateChannel,
+) -> anyhow::Result<UpdateCheck> {
+    check_for_update(current_version).await
+}
+
+/// 镜像参数被忽略：始终从官网下载并按签名清单校验。
+pub async fn perform_update_with_options<F>(
+    release: &Release,
+    download_dir: &Path,
+    _options: &UpdateDownloadOptions,
+    on_progress: F,
+) -> anyhow::Result<UpdateInstall>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    perform_update_with_progress(release, download_dir, on_progress).await
+}
+
+/// 镜像参数被忽略：始终从官网下载并按签名清单校验。
+pub async fn download_update_with_options<F>(
+    release: &Release,
+    download_dir: &Path,
+    _options: &UpdateDownloadOptions,
+    on_progress: F,
+) -> anyhow::Result<PathBuf>
+where
+    F: FnMut(UpdateProgress) + Send,
+{
+    download_update_with_progress(release, download_dir, on_progress).await
+}
+
+/// 已经装上的版本不再需要安装包（上游 #3094）：启动时删掉 `updates/` 里版本号不高于当前运行版本的
+/// 安装包及其完成标记，比当前新的（后台已下好、还没装）保留。文件名里认不出版本号的不动。
+pub fn prune_installed_installers(download_dir: &Path, current_version: &str) -> Vec<PathBuf> {
+    let Ok(current) = parse_version_tag(current_version) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(download_dir) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
+        if !is_installer_asset_path(&path) {
+            continue;
+        }
+        let Some(mut version) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(installer_file_version)
+        else {
+            continue;
+        };
+        let mut current = current.clone();
+        let len = version.len().max(current.len());
+        version.resize(len, 0);
+        current.resize(len, 0);
+        if version > current {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            let _ = std::fs::remove_file(completion_marker(&path));
+            removed.push(path);
+        }
+    }
+    removed
+}
+
+/// 从 `FastAiAPI-Codex++-2.6.7-macos-arm64.dmg` 这类文件名里取第一个 `数字.数字.数字` 版本号。
+fn installer_file_version(name: &str) -> Option<Vec<u64>> {
+    name.split(['-', '_', ' '])
+        .map(|part| part.trim_start_matches(['v', 'V']))
+        .find(|part| {
+            let segments: Vec<&str> = part.split('.').collect();
+            segments.len() >= 3
+                && segments[..3]
+                    .iter()
+                    .all(|segment| !segment.is_empty() && segment.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .and_then(|part| {
+            part.split('.')
+                .take(3)
+                .map(|segment| segment.parse::<u64>().ok())
+                .collect()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

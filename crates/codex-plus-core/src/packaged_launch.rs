@@ -47,7 +47,9 @@
 //! 3. cmdlet 是否返回带 `Id` 的对象——决定 [`activate_in_package_context`] 返回的 PID 是否
 //!    可用；返回 [`UNKNOWN_PROCESS_ID`] 说明没报回；
 //! 4. `start /b` 出来的子进程在 cmd.exe 退出后是否继续存活（控制台生命周期）；
-//! 5. 含非 ASCII 的路径（中文用户名）在 cmd 按 OEM 代码页解析 .cmd 时是否仍然正确；
+//! 5. 含非 ASCII 的路径（中文用户名）在 cmd 按 OEM 代码页解析 .cmd 时会乱码（issue #3709）；
+//!    wrapper 现已在首行之后显式执行 `chcp 65001 >nul 2>&1` 切到 UTF-8 代码页，仍需在中文
+//!    Windows 实机确认包上下文下的控制台代码页切换生效；
 //! 6. 包上下文里拉起的 Codex 是否依赖发起激活的 PowerShell 宿主存活（issue #2764：宿主一直
 //!    存活的交互式 shell 能拉起，宿主立刻退出的 Codex++ 拉不起）。主实例兜底因此让宿主活到
 //!    调试端口可连，再看 Codex 在宿主退出后是否仍在（诊断日志的 `codex_pids_after`）。
@@ -116,6 +118,44 @@ fn push_env_scrub_lines(script: &mut String) {
     for name in SCRUBBED_CODEX_ENV_VARS {
         script.push_str(&format!("set \"{name}=\"\r\n"));
     }
+}
+
+/// wrapper 里给 Codex 设 `NO_PROXY`（issue #3131）：包上下文里的 Codex 读的是 MSIX 包视图的
+/// WinINET 代理，那里残留的失效代理会把发往本地网关的请求也拦走。值见
+/// [`crate::proxy::codex_launch_no_proxy`]（保留用户原有排除项，补上回环地址）。
+///
+/// cmd 的环境变量名不分大小写，`NO_PROXY` 与 `no_proxy` 是同一个，设一次即可。`%` 写成
+/// `%%`；带双引号或换行的条目没法安全放进 `set "..."`，直接丢掉（正常的主机名 / 网段不会有）。
+fn push_no_proxy_line(script: &mut String, no_proxy: &str) {
+    let value = no_proxy
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && !entry.contains(['"', '\r', '\n', '\0']))
+        .collect::<Vec<_>>()
+        .join(",")
+        .replace('%', "%%");
+    if !value.is_empty() {
+        script.push_str(&format!("set \"NO_PROXY={value}\"\r\n"));
+    }
+}
+
+/// 将额外启动环境变量（例如 `CODEX_APP_SERVER_FORCE_CLI=1`，#3435）安全写入 `.cmd` wrapper。
+fn push_extra_env_lines(script: &mut String, extra_env: &[(&str, String)]) -> anyhow::Result<()> {
+    for (key, value) in extra_env {
+        let valid_key = !key.is_empty()
+            && key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_');
+        if !valid_key {
+            bail!("非法启动环境变量名：{key}");
+        }
+        if value.contains(['"', '\r', '\n', '\0']) {
+            bail!("启动环境变量 {key} 的值包含无法写入脚本的字符");
+        }
+        let escaped = value.replace('%', "%%");
+        script.push_str(&format!("set \"{key}={escaped}\"\r\n"));
+    }
+    Ok(())
 }
 
 /// Chromium「提权启动时自动降权重启」的豁免开关（issue #2789 #2764）。
@@ -314,6 +354,26 @@ fn build_wrapper_script_for_port(
     user_data_dir: &Path,
     port: u16,
 ) -> anyhow::Result<String> {
+    build_wrapper_script_for_port_with_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        port,
+        &[],
+    )
+}
+
+fn build_wrapper_script_for_port_with_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    port: u16,
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<String> {
     let state_dir_literal = batch_path_literal(state_dir)?;
     let executable_literal = batch_path_literal(executable)?;
     let codex_home_literal = batch_path_literal(codex_home)?;
@@ -327,9 +387,15 @@ fn build_wrapper_script_for_port(
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
+    // .cmd 按 UTF-8（无 BOM）落盘，必须在任何可能含中文等非 ASCII 路径的行之前
+    // 显式切到 UTF-8 代码页（65001），否则 cmd.exe 会按系统 OEM 代码页（如 CP936）
+    // 解码后续行，导致 --user-data-dir 与环境变量路径乱码（issue #3709）。
+    script.push_str("chcp 65001 >nul 2>&1\r\n");
     // 只 setlocal，不开 delayedexpansion：路径里的 `!` 在 delayedexpansion 下会被吃掉。
     script.push_str("setlocal\r\n");
     push_env_scrub_lines(&mut script);
+    push_no_proxy_line(&mut script, &crate::proxy::codex_launch_no_proxy());
+    push_extra_env_lines(&mut script, extra_env)?;
     script.push_str(&format!("set \"CODEX_HOME={codex_home_literal}\"\r\n"));
     script.push_str(&format!(
         "set \"CODEX_SQLITE_HOME={sqlite_home_literal}\"\r\n"
@@ -403,6 +469,28 @@ pub fn prepare_wrapper_script_with_port(
     debug_port: u16,
     known_ports: &[u16],
 ) -> anyhow::Result<PreparedWrapper> {
+    prepare_wrapper_script_with_port_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        debug_port,
+        known_ports,
+        &[],
+    )
+}
+
+pub fn prepare_wrapper_script_with_port_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    debug_port: u16,
+    known_ports: &[u16],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PreparedWrapper> {
     // 新实例不能复用一个已经监听的 CDP；那可能属于另一实例。
     let debug_port = select_debug_port_with(
         debug_port,
@@ -412,13 +500,14 @@ pub fn prepare_wrapper_script_with_port(
         || crate::ports::find_available_loopback_port(),
     )
     .context("找不到可用的回环调试端口")?;
-    let script = build_wrapper_script_for_port(
+    let script = build_wrapper_script_for_port_with_env(
         state_dir,
         executable,
         codex_home,
         sqlite_home,
         user_data_dir,
         debug_port,
+        extra_env,
     )?;
     Ok(PreparedWrapper {
         path: write_wrapper_script(state_dir, &script)?,
@@ -437,10 +526,19 @@ pub const MAIN_WRAPPER_FILE_NAME: &str = "packaged-launch-main.cmd";
 ///   默认数据目录与实例身份；
 /// - 参数原样取自 AUMID 激活要用的那份（调试端口 + 用户附加参数），保证两条路径启动出的
 ///   实例一致；
-/// - 只清掉 [`SCRUBBED_CODEX_ENV_VARS`]（issue #2764），其余环境原样保留。
+/// - 只清掉 [`SCRUBBED_CODEX_ENV_VARS`]（issue #2764），并给 `NO_PROXY` 补上回环地址
+///   （issue #3131，读当前进程环境与 WinINET 设置），其余环境原样保留。
 pub fn build_main_instance_wrapper_script(
     executable: &Path,
     args: &[String],
+) -> anyhow::Result<String> {
+    build_main_instance_wrapper_script_with_env(executable, args, &[])
+}
+
+pub fn build_main_instance_wrapper_script_with_env(
+    executable: &Path,
+    args: &[String],
+    extra_env: &[(&str, String)],
 ) -> anyhow::Result<String> {
     let executable_literal = batch_path_literal(executable)?;
     let executable_dir = executable
@@ -455,6 +553,8 @@ pub fn build_main_instance_wrapper_script(
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
+    // 同多开 wrapper：在任何可能含非 ASCII 路径/参数或日期输出的行之前切到 UTF-8 代码页（issue #3709）。
+    script.push_str("chcp 65001 >nul 2>&1\r\n");
     script.push_str("setlocal\r\n");
     // issue #2764：包上下文里的 cmd 输出拿不到，失败时分不清「wrapper 根本没执行」还是
     // 「start 执行了但 Codex 起来又退了」。这里只往 wrapper 旁写两行轨迹（时间 + start 的
@@ -464,6 +564,8 @@ pub fn build_main_instance_wrapper_script(
         ">\"%~dpn0{MAIN_WRAPPER_TRACE_SUFFIX}\" echo [%DATE% %TIME%] wrapper started\r\n"
     ));
     push_env_scrub_lines(&mut script);
+    push_no_proxy_line(&mut script, &crate::proxy::codex_launch_no_proxy());
+    push_extra_env_lines(&mut script, extra_env)?;
     if let Some(dir) = executable_dir {
         // 与多开 wrapper 一致：尽力切到 exe 所在目录，失败时 cmd 继续执行下一行。
         script.push_str(&format!("cd /d \"{dir}\"\r\n"));
@@ -761,7 +863,16 @@ pub fn prepare_main_instance_wrapper(
     executable: &Path,
     args: &[String],
 ) -> anyhow::Result<PathBuf> {
-    let script = build_main_instance_wrapper_script(executable, args)?;
+    prepare_main_instance_wrapper_with_env(state_dir, executable, args, &[])
+}
+
+pub fn prepare_main_instance_wrapper_with_env(
+    state_dir: &Path,
+    executable: &Path,
+    args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PathBuf> {
+    let script = build_main_instance_wrapper_script_with_env(executable, args, extra_env)?;
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("创建状态目录失败：{}", state_dir.display()))?;
     let path = state_dir.join(MAIN_WRAPPER_FILE_NAME);
@@ -1230,16 +1341,14 @@ fn activate_in_package_context_blocking(
 
 /// 该实例是否已就绪：CDP 端口能连上并返回 Codex 页面 == 启动成功。
 ///
-/// 判据用 `cdp::endpoint_available`（要求 `/json` 里确实有 Codex 的页面目标），不是「端口
-/// 被占用」——端口被无关进程占着不算就绪。`timeout` 为 0 表示只探一次。
-///
-/// 注意：每次探测本身最长会阻塞约 600ms（连接 + 读取各 300ms），所以总时长可能略微超过
-/// `timeout`；这是同步阻塞函数，在 async 上下文里应放到 `spawn_blocking` 里调。
+/// 判据用 `cdp::endpoint_available_with_timeout(port, 1s)`（要求 `/json` 里确实有 Codex 的页面目标），
+/// 不是「端口被占用」——端口被无关进程占着不算就绪；单次探测放宽至 1 秒，避免 Windows 冷启动
+/// 期间 `/json` 响应略慢于 300ms 被反复误判超时（#3504）。`timeout` 为 0 表示只探一次。
 pub fn wait_for_instance_ready(debug_port: u16, timeout: Duration) -> bool {
     wait_for_instance_ready_with(
         debug_port,
         timeout,
-        crate::cdp::endpoint_available,
+        |port| crate::cdp::endpoint_available_with_timeout(port, Duration::from_secs(1)),
         READY_POLL_INTERVAL,
     )
 }
@@ -1283,21 +1392,49 @@ pub fn fallback_direct_launch(
     args: &[String],
     state_dir: &Path,
 ) -> anyhow::Result<u32> {
-    let child = direct_launch_command(executable, args, state_dir)
+    fallback_direct_launch_with_env(executable, args, state_dir, &[])
+}
+
+pub fn fallback_direct_launch_with_env(
+    executable: &Path,
+    args: &[String],
+    state_dir: &Path,
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<u32> {
+    let child = direct_launch_command_with_env(executable, args, state_dir, extra_env)
         .spawn()
         .with_context(|| format!("按路径启动 Codex 失败：{}", executable.display()))?;
     // 句柄直接丢弃：子进程继续跑（std 的 Child drop 不会杀进程），调用方按 PID 跟踪。
     Ok(child.id())
 }
 
+#[allow(dead_code)]
 fn direct_launch_command(executable: &Path, args: &[String], state_dir: &Path) -> Command {
+    direct_launch_command_with_env(executable, args, state_dir, &[])
+}
+
+fn direct_launch_command_with_env(
+    executable: &Path,
+    args: &[String],
+    state_dir: &Path,
+    extra_env: &[(&str, String)],
+) -> Command {
     let mut command = Command::new(executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+    }
     command
         .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env(STATE_DIR_ENV, state_dir)
-        .env("CODEX_PLUS_MULTI_INSTANCE", "1");
+        .env("CODEX_PLUS_MULTI_INSTANCE", "1")
+        // 与 wrapper 一致：回环地址不走系统代理（issue #3131）。
+        .envs(crate::proxy::codex_launch_no_proxy_env())
+        .envs(extra_env.iter().map(|(k, v)| (*k, v.as_str())));
     if let Some(user_data_dir) = args
         .iter()
         .find_map(|arg| arg.strip_prefix("--user-data-dir="))
@@ -1313,11 +1450,6 @@ fn direct_launch_command(executable: &Path, args: &[String], state_dir: &Path) -
         .filter(|dir| !dir.as_os_str().is_empty())
     {
         command.current_dir(dir);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
     }
     command
 }
@@ -1966,6 +2098,47 @@ mod tests {
                 assert!(clear < start, "{name} 必须在 start 之前清掉");
             }
         }
+    }
+
+    #[test]
+    fn both_wrappers_bypass_proxies_for_loopback_before_starting_codex() {
+        // issue #3131：包视图里的失效系统代理不能拦走发往本地网关的请求。
+        let main = build_main_instance_wrapper_script(
+            Path::new(r"C:\app\ChatGPT.exe"),
+            &["--remote-debugging-port=9229".to_string()],
+        )
+        .unwrap();
+        let multi = build_wrapper_script_for_port(
+            Path::new(r"C:\state"),
+            Path::new(r"C:\app\ChatGPT.exe"),
+            Path::new(r"C:\home"),
+            Path::new(r"C:\home"),
+            Path::new(r"C:\user-data"),
+            9333,
+        )
+        .unwrap();
+        for script in [&main, &multi] {
+            let start = script.find("start \"\" /b").unwrap();
+            let set = script
+                .find("set \"NO_PROXY=")
+                .unwrap_or_else(|| panic!("缺少 NO_PROXY：{script}"));
+            assert!(set < start, "NO_PROXY 必须在 start 之前设置");
+            let line = script[set..].lines().next().unwrap();
+            // 继承的 NO_PROXY 因测试环境而异，只要求回环三项都在。
+            for host in ["localhost", "127.0.0.1", "::1"] {
+                assert!(line.split(['=', ',', '"']).any(|entry| entry == host), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn no_proxy_line_escapes_percent_and_drops_unsafe_entries() {
+        let mut script = String::new();
+        push_no_proxy_line(&mut script, "a%b, bad\"entry ,10.0.0.0/8,localhost,127.0.0.1,::1");
+        assert_eq!(script, "set \"NO_PROXY=a%%b,10.0.0.0/8,localhost,127.0.0.1,::1\"\r\n");
+        let mut empty = String::new();
+        push_no_proxy_line(&mut empty, " , ");
+        assert!(empty.is_empty());
     }
 
     #[test]
@@ -2703,5 +2876,176 @@ mod tests {
             package_context_launch_observation(None, true),
             "wrapper 已执行"
         );
+    }
+
+    #[test]
+    fn wrapper_scripts_emit_extra_launch_env_vars_safely() {
+        let env = [("CODEX_APP_SERVER_FORCE_CLI", "1".to_string())];
+        let main_script = build_main_instance_wrapper_script_with_env(
+            Path::new(r"C:\app\ChatGPT.exe"),
+            &["--remote-debugging-port=9229".to_string()],
+            &env,
+        )
+        .unwrap();
+        assert!(main_script.contains("set \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"));
+
+        let multi_script = build_wrapper_script_for_port_with_env(
+            Path::new(r"C:\state"),
+            Path::new(r"C:\app\ChatGPT.exe"),
+            Path::new(r"C:\codex"),
+            Path::new(r"C:\codex"),
+            Path::new(r"C:\userdata"),
+            9230,
+            &env,
+        )
+        .unwrap();
+        assert!(multi_script.contains("set \"CODEX_APP_SERVER_FORCE_CLI=1\"\r\n"));
+
+        assert!(build_main_instance_wrapper_script_with_env(
+            Path::new(r"C:\app\ChatGPT.exe"),
+            &[],
+            &[("BAD\"KEY", "1".to_string())],
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn both_wrappers_switch_to_utf8_code_page_before_non_ascii_paths() {
+        // issue #3709：中文用户名路径写入 UTF-8 .cmd 时，未切换 UTF-8 代码页会被 cmd.exe
+        // 按系统 OEM 代码页（如简体中文 CP936）错误解码（“力作” → “鍔涗綔”）。
+        let user_data_dir =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53");
+        let state_dir =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53\state");
+        let codex_home =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53\codex");
+        let sqlite_home =
+            Path::new(r"C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53\sqlite");
+        let extra_env = [(
+            "CODEX_TEST_NON_ASCII",
+            r"C:\Users\力作02\extra".to_string(),
+        )];
+
+        let multi = build_wrapper_script_for_port_with_env(
+            state_dir,
+            Path::new(WINDOWS_EXE),
+            codex_home,
+            sqlite_home,
+            user_data_dir,
+            9333,
+            &extra_env,
+        )
+        .unwrap();
+        let main = build_main_instance_wrapper_script_with_env(
+            Path::new(WINDOWS_EXE),
+            &[
+                "--remote-debugging-port=9229".to_string(),
+                format!("--user-data-dir={}", user_data_dir.display()),
+            ],
+            &extra_env,
+        )
+        .unwrap();
+
+        for script in [&multi, &main] {
+            // 不得带 UTF-8 BOM：带 BOM 会让 cmd.exe 在第一行解析报错。
+            assert!(!script.starts_with('\u{feff}'));
+            assert!(script.starts_with("@echo off\r\n"));
+            let chcp_pos = script
+                .find("chcp 65001 >nul 2>&1\r\n")
+                .unwrap_or_else(|| panic!("wrapper 缺少 UTF-8 代码页切换：{script}"));
+            let first_non_ascii = script
+                .char_indices()
+                .find_map(|(idx, ch)| (!ch.is_ascii()).then_some(idx))
+                .expect("测试用例应包含中文路径");
+            assert!(
+                chcp_pos < first_non_ascii,
+                "chcp 65001 必须出现在任何非 ASCII 路径/参数之前"
+            );
+            assert!(
+                script[..chcp_pos].is_ascii(),
+                "chcp 65001 之前的所有行必须是纯 ASCII，避免 OEM 代码页下偏移错位"
+            );
+            assert!(
+                script
+                    .split('\n')
+                    .all(|line| line.is_empty() || line.ends_with('\r')),
+                ".cmd 必须全部使用 CRLF"
+            );
+        }
+
+        assert!(multi.contains(
+            r#"set "CODEX_ELECTRON_USER_DATA_PATH=C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53""#
+        ));
+        assert!(multi.contains(
+            r#"--user-data-dir="C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53""#
+        ));
+        assert!(main.contains(
+            r#"--user-data-dir=C:\Users\力作02\AppData\Local\CodexPlusPlus\multi\relay-mxmrgu53"#
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_wrapper_script_preserves_chinese_user_data_dir_through_cmd_exe() {
+        use std::os::windows::process::CommandExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let chinese_root = temp.path().join("力作02").join("relay-mxmrgu53");
+        let state_dir = chinese_root.join("state");
+        let codex_home = chinese_root.join("codex");
+        let sqlite_home = chinese_root.join("sqlite");
+        let user_data_dir = chinese_root.join("user-data");
+        std::fs::create_dir_all(&user_data_dir).unwrap();
+
+        // start 遇到 .cmd 会再启动一层命令解释器；用和正式启动一样的 .exe
+        // 接收 Unicode 环境和 argv，避免用第二次批处理解码来验证第一次解码。
+        let probe_out = temp.path().join("probe.json");
+        std::fs::write(
+            temp.path().join("probe.cjs"),
+            r#"require('node:fs').writeFileSync('probe.json', JSON.stringify({
+                userData: process.env.CODEX_ELECTRON_USER_DATA_PATH,
+                home: process.env.CODEX_HOME,
+                state: process.env.CODEX_PLUS_STATE_DIR,
+                sqlite: process.env.CODEX_SQLITE_HOME,
+                args: process.argv.slice(2)
+            }));"#,
+        )
+        .unwrap();
+        let script = build_wrapper_script_for_port_with_env(
+            &state_dir,
+            Path::new("node.exe"),
+            &codex_home,
+            &sqlite_home,
+            &user_data_dir,
+            9333,
+            &[],
+        )
+        .unwrap();
+        // 仅插入探针入口和同步等待，生产脚本生成的环境赋值及所有参数原样交给 cmd。
+        let launch = r#"start "" /b "node.exe" "#;
+        assert_eq!(script.matches(launch).count(), 1);
+        let script = script.replacen(launch, r#"start "" /b /wait "node.exe" probe.cjs "#, 1);
+        let wrapper = write_wrapper_script(&state_dir, &script).unwrap();
+        let output = Command::new("cmd.exe")
+            .current_dir(temp.path())
+            .args(["/d", "/c"])
+            .arg(&wrapper)
+            .creation_flags(crate::windows_integration::CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && probe_out.is_file(), "探针失败：{output:?}");
+        let captured: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(probe_out).unwrap()).unwrap();
+        assert_eq!(captured, serde_json::json!({
+            "userData": user_data_dir,
+            "home": codex_home,
+            "state": state_dir,
+            "sqlite": sqlite_home,
+            "args": [
+                "--remote-debugging-port=9333",
+                "--remote-allow-origins=http://127.0.0.1:9333",
+                format!("--user-data-dir={}", user_data_dir.display()),
+            ]
+        }));
     }
 }

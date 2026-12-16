@@ -434,6 +434,16 @@ pub fn delete_current_user_key(subkey: &str) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
+    enumerate_processes_matching(|_| true)
+}
+
+/// 枚举 Windows 进程，但只对进程文件名命中 `match_exe` 的条目调用 `OpenProcess` /
+/// `QueryFullProcessImageNameW`（#3623：高频检查单个应用是否在跑时，避免扫全系统 200+ 进程路径）。
+#[cfg(windows)]
+pub fn enumerate_processes_matching<F>(match_exe: F) -> Vec<WindowsProcessInfo>
+where
+    F: Fn(&str) -> bool,
+{
     let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
         return Vec::new();
     };
@@ -450,18 +460,47 @@ pub fn enumerate_processes() -> Vec<WindowsProcessInfo> {
         return Vec::new();
     }
     loop {
-        let process_id = entry.th32ProcessID;
-        processes.push(WindowsProcessInfo {
-            process_id,
-            parent_process_id: entry.th32ParentProcessID,
-            exe_file: nul_terminated_wide_to_string(&entry.szExeFile),
-            executable_path: query_process_image_path(process_id),
-        });
+        let exe_file = nul_terminated_wide_to_string(&entry.szExeFile);
+        if match_exe(&exe_file) {
+            let process_id = entry.th32ProcessID;
+            processes.push(WindowsProcessInfo {
+                process_id,
+                parent_process_id: entry.th32ParentProcessID,
+                exe_file,
+                executable_path: query_process_image_path(process_id),
+            });
+        }
         if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
             break;
         }
     }
     processes
+}
+
+#[cfg(windows)]
+pub(crate) fn checked_process_snapshot() -> anyhow::Result<Vec<(u32, String)>> {
+    use windows::Win32::Foundation::ERROR_NO_MORE_FILES;
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?;
+    anyhow::ensure!(!snapshot.is_invalid(), "invalid Windows process snapshot");
+    let _guard = HandleGuard(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    unsafe { Process32FirstW(snapshot, &mut entry) }?;
+    let mut processes = Vec::new();
+    loop {
+        processes.push((
+            entry.th32ProcessID,
+            nul_terminated_wide_to_string(&entry.szExeFile),
+        ));
+        match unsafe { Process32NextW(snapshot, &mut entry) } {
+            Ok(()) => {}
+            Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(processes),
+            Err(error) => return Err(error).context("incomplete Windows process snapshot"),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1409,6 +1448,17 @@ impl TrackedWindowsProcess {
         }))
     }
 
+    /// 只从已确认退出的原始句柄取退出码，避免 PID 复用或把 STILL_ACTIVE 当成退出码。
+    pub fn exit_code(&self) -> anyhow::Result<Option<u32>> {
+        use std::os::windows::io::AsRawHandle;
+        if self.is_alive()? {
+            return Ok(None);
+        }
+        let mut code = 0;
+        unsafe { GetExitCodeProcess(HANDLE(self.handle.as_raw_handle()), &mut code) }?;
+        Ok(Some(code))
+    }
+
     pub fn is_alive(&self) -> anyhow::Result<bool> {
         use std::os::windows::io::AsRawHandle;
         use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -1497,6 +1547,24 @@ pub(crate) fn loopback_listener_process_ids(port: u16) -> anyhow::Result<Vec<u32
     ids.sort_unstable();
     ids.dedup();
     Ok(ids)
+}
+
+/// 停止后复核失败时的监听者脱敏身份摘要：只暴露 PID 与映像文件名，不记录完整路径或参数（#3074）。
+#[cfg(windows)]
+pub(crate) fn loopback_listener_summaries(port: u16) -> anyhow::Result<Vec<String>> {
+    Ok(loopback_listener_process_ids(port)?
+        .into_iter()
+        .map(|process_id| {
+            let image = query_process_image_path(process_id).and_then(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
+            match image {
+                Some(name) => format!("pid {process_id}（{name}）"),
+                None => format!("pid {process_id}"),
+            }
+        })
+        .collect())
 }
 
 #[cfg(any(windows, test))]
@@ -1717,6 +1785,23 @@ pub fn activate_process_window(process_id: u32) -> bool {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        SetForegroundWindow(hwnd).as_bool()
+    }
+}
+
+/// 只唤起该进程已经显示（含最小化）的窗口，绝不把隐藏窗口翻出来。
+/// 给管理器二次启动用：Win32 直接 ShowWindow 隐藏的 Tauri 窗口会绕过 tao 的可见标记，
+/// 轻量模式下主窗口已销毁时还会翻出仅剩的、隐藏着的托盘快捷面板，且之后 hide() 不生效（issue #3223）。
+/// 主窗口隐藏或已销毁时返回 false，交给 window-activation 请求文件由主进程用 tauri 显示。
+#[cfg(windows)]
+pub fn activate_visible_process_window(process_id: u32) -> bool {
+    let Some(hwnd) = visible_window_for_process(process_id) else {
+        return false;
+    };
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
         }
         SetForegroundWindow(hwnd).as_bool()
     }
@@ -2059,6 +2144,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(held.is_alive().unwrap());
+        let tracked = TrackedWindowsProcess::capture(child.0.id(), &std::env::current_exe().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(tracked.exit_code().unwrap(), None);
         assert_eq!(child_process_birth_id(&child.0), Some(held.birth_id));
         let environment = held.stop_environment().unwrap();
         assert_eq!(
@@ -2084,5 +2173,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!held.is_alive().unwrap());
+        assert_eq!(tracked.exit_code().unwrap(), Some(0));
     }
 }

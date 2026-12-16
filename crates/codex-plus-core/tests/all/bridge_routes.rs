@@ -16,6 +16,33 @@ use codex_plus_core::user_scripts::UserScriptManager;
 use serde_json::{Value, json};
 
 #[tokio::test]
+async fn proxy_status_bridge_uses_the_injected_helper_port() {
+    use codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let _state = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let helper = MockServer::start().await;
+    let expected = json!({
+        "status": "ok",
+        "requests": [{ "threadId": "test-thread", "phase": "generating" }]
+    });
+    Mock::given(method("POST"))
+        .and(path("/proxy-status"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&expected))
+        .expect(1)
+        .mount(&helper)
+        .await;
+
+    let ctx = test_context().with_helper_port(helper.address().port());
+    set_diagnostic_log_path_for_tests(Some(temp.path().join("codex-plus.log")));
+    let result = handle_bridge_request(ctx, "/proxy-status", json!({})).await;
+    set_diagnostic_log_path_for_tests(None);
+    assert_eq!(result, expected);
+}
+
+#[tokio::test]
 async fn thread_resume_metadata_requires_an_explicit_local_host_before_reading_storage() {
     for payload in [json!({"thread_id":"a"}), json!({"thread_id":"a","host_id":"remote"}),
         json!({"thread_id":"a","host_id":"local","hostId":"remote"})] {
@@ -32,9 +59,11 @@ async fn bridge_routes_cover_all_current_paths() {
 
     let cases = [
         ("/settings/get", json!({})),
+        ("/gateway/connection-generation", json!({})),
         ("/settings/set", json!({"providerSyncEnabled": true})),
         ("/settings/catalog", json!({})),
         ("/settings/public", json!({})),
+        ("/provider-prices/public", json!({})),
         ("/model-catalog/public", json!({})),
         ("/user-scripts/list", json!({})),
         ("/user-scripts/set-enabled", json!({"enabled": false})),
@@ -73,6 +102,9 @@ async fn bridge_routes_cover_all_current_paths() {
             "/script-market/install",
             json!({"id": "codex-relay-balance"}),
         ),
+        ("/script-market/package/prepare", json!({"id": "request-toasts"})),
+        ("/script-market/package/install", json!({"token": "t1", "enable": true})),
+        ("/script-market/package/discard", json!({"token": "t1"})),
         ("/stepwise/settings", json!({})),
         (
             "/stepwise/generate",
@@ -84,6 +116,8 @@ async fn bridge_routes_cover_all_current_paths() {
             json!({"session_id": "s1", "title": "First", "host_id": "local"}),
         ),
         ("/undo", json!({"undo_token": "undo-1"})),
+        ("/session-index/repair", json!({})),
+        ("/session-index/report", json!({})),
         (
             "/export-markdown",
             json!({"session_id": "s1", "title": "First"}),
@@ -107,6 +141,109 @@ async fn bridge_routes_cover_all_current_paths() {
             "{path} should be routed"
         );
     }
+}
+
+#[tokio::test]
+async fn gateway_connection_generation_uses_current_home_and_reports_read_errors() {
+    let service = Arc::new(FakeSettings::default());
+    let home = service.codex_home_dir();
+    let ctx = BridgeContext::new(service.clone(), Arc::new(FakeRuntime::default()), Arc::new(FakeData));
+
+    let initial = handle_bridge_request(ctx.clone(), "/gateway/connection-generation", json!({})).await;
+    assert_eq!(initial, json!({"status": "ok", "active": false, "generation": ""}));
+    let generation = codex_plus_core::gateway::connection_generation::publish(&home).unwrap();
+    {
+        let mut settings = service.settings.lock().unwrap();
+        settings.relay_profiles_enabled = true;
+        settings.active_relay_id = codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID.into();
+    }
+    let active = handle_bridge_request(ctx.clone(), "/gateway/connection-generation", json!({})).await;
+    assert_eq!(active, json!({"status": "ok", "active": true, "generation": generation}));
+    service.settings.lock().unwrap().relay_profiles_enabled = false;
+    let disabled = handle_bridge_request(ctx.clone(), "/gateway/connection-generation", json!({})).await;
+    assert_eq!(disabled["active"], false);
+    service.settings.lock().unwrap().relay_profiles_enabled = true;
+    service.settings.lock().unwrap().active_relay_id = "direct".into();
+    let direct = handle_bridge_request(ctx.clone(), "/gateway/connection-generation", json!({})).await;
+    assert_eq!(direct["active"], false);
+
+    let marker = home.join("codex-plus-gateway-connection-generation");
+    std::fs::remove_file(&marker).unwrap();
+    std::fs::create_dir(&marker).unwrap();
+    let direct = handle_bridge_request(ctx.clone(), "/gateway/connection-generation", json!({})).await;
+    assert_eq!(direct, json!({"status": "ok", "active": false, "generation": ""}));
+    let settings = handle_bridge_request(ctx.clone(), "/settings/get", json!({})).await;
+    assert_eq!(settings["activeRelayId"], "direct");
+    let saved = handle_bridge_request(ctx.clone(), "/settings/set", json!({"providerSyncEnabled": true})).await;
+    assert_eq!(saved["providerSyncEnabled"], true);
+    service.settings.lock().unwrap().active_relay_id =
+        codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID.into();
+    assert_eq!(
+        handle_bridge_request(ctx.clone(), "/gateway/connection-generation", json!({})).await["status"],
+        "failed"
+    );
+}
+
+#[tokio::test]
+async fn reload_route_reports_unconfirmed_result() {
+    let _state = crate::common::global_state_lock();
+    let temp = tempfile::tempdir().unwrap();
+    codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(Some(temp.path().join("codex-plus.log")));
+    let runtime = Arc::new(FakeRuntime::default());
+    *runtime.reload_unknown.lock().unwrap() = true;
+    let ctx = BridgeContext::new(
+        Arc::new(FakeSettings::default()), runtime, Arc::new(FakeData),
+    );
+    let result = handle_bridge_request(ctx, "/user-scripts/reload", json!({})).await;
+    codex_plus_core::diagnostic_log::set_diagnostic_log_path_for_tests(None);
+    assert_eq!(result["status"], "unknown");
+    assert!(result["message"].as_str().unwrap().contains("尚未确认"));
+}
+
+#[tokio::test]
+async fn provider_prices_public_route_reads_only_projected_gateway_prices() {
+    let _state = crate::common::IsolatedTestState::new();
+    let settings = Arc::new(FakeSettings::default());
+    let path = settings.gateway_store().path;
+    let ctx = BridgeContext::new(settings, Arc::new(FakeRuntime::default()), Arc::new(FakeData));
+    assert_eq!(
+        handle_bridge_request(ctx.clone(), "/provider-prices/public", json!({})).await,
+        json!({"providers": []})
+    );
+    assert!(!path.exists());
+
+    let fixture = json!({
+        "version": 4,
+        "providers": [
+            {
+                "enabled": false,
+                "relay": {"id":"stable-id","name":"Supplier","apiKey":"SECRET_KEY",
+                    "baseUrl":"https://SECRET_HOST","authContents":"SECRET_AUTH"},
+                "proxy":"SECRET_PROXY",
+                "futurePrivate":"SECRET_EXTRA",
+                "price":{"currency":"USD","input":1.0,"cachedInput":0.0,"output":3.0},
+                "modelPrices":{"Model[1M]":{"currency":"CNY","input":2.0,"cachedInput":0.1,"output":4.0}}
+            },
+            {"relay":{"id":"no-price","name":"No price"}}
+        ]
+    }).to_string();
+    std::fs::write(&path, &fixture).unwrap();
+    let result = handle_bridge_request(ctx.clone(), "/provider-prices/public", json!({"ignored": true})).await;
+    assert_eq!(result, json!({"providers": [
+        {"id":"stable-id","name":"Supplier",
+            "price":{"currency":"USD","input":1.0,"cachedInput":0.0,"output":3.0},
+            "modelPrices":{"Model[1M]":{"currency":"CNY","input":2.0,"cachedInput":0.1,"output":4.0}}},
+        {"id":"no-price","name":"No price","price":null,"modelPrices":{}}
+    ]}));
+    assert!(!result.to_string().contains("SECRET"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture, "只读接口不能修改网关配置");
+
+    std::fs::write(&path, "{\"secret\":\"SECRET_CORRUPT\"").unwrap();
+    let failed = handle_bridge_request(ctx, "/provider-prices/public", json!({})).await;
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["message"], "无法读取供应商配置价");
+    assert!(!failed.to_string().contains("SECRET"));
+    assert!(!failed.to_string().contains("gateway.json"));
 }
 
 #[tokio::test]
@@ -665,6 +802,13 @@ async fn settings_catalog_route_returns_the_single_catalog_file() {
     let result = handle_bridge_request(test_context(), "/settings/catalog", json!({})).await;
     assert_eq!(result, enhancement_settings_catalog_file());
     assert!(result["items"].as_array().is_some_and(|items| !items.is_empty()));
+    let data_keys: Vec<&str> = result["dataSettings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|setting| setting["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(data_keys, ["sessionSourceRules", "sessionRetentionPolicies"]);
 }
 
 #[test]
@@ -706,6 +850,56 @@ fn settings_catalog_items_map_to_real_backend_settings() {
             }
             other => panic!("{key} 使用了未知控件类型 {other}"),
         }
+    }
+}
+
+#[test]
+fn settings_catalog_data_settings_map_to_real_backend_array_fields() {
+    let catalog = enhancement_settings_catalog_file();
+    let defaults = serde_json::to_value(BackendSettings::default()).unwrap();
+    let groups = catalog["groups"].as_array().unwrap();
+    let mut keys: std::collections::HashSet<&str> = catalog["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["key"].as_str().unwrap())
+        .collect();
+    let data_settings = catalog["dataSettings"].as_array().unwrap();
+    assert_eq!(
+        data_settings
+            .iter()
+            .map(|setting| setting["key"].as_str().unwrap())
+            .collect::<std::collections::HashSet<_>>(),
+        std::collections::HashSet::from(["sessionSourceRules", "sessionRetentionPolicies"])
+    );
+    for setting in data_settings {
+        let key = setting["key"].as_str().unwrap();
+        let group = setting["group"].as_str().unwrap();
+        assert!(keys.insert(key), "{key} 在清单里重复");
+        assert!(
+            groups
+                .iter()
+                .any(|entry| entry["id"].as_str() == Some(group)),
+            "{key} 引用了不存在的分组"
+        );
+        assert_eq!(group, "chat");
+        assert_eq!(setting["surface"].as_str(), Some("manager"));
+        assert_eq!(setting["editor"].as_str(), Some(key));
+        assert!(catalog["builtins"].as_array().unwrap().iter().all(|entry| {
+            entry["id"].as_str() != Some(key) && entry["setting"].as_str() != Some(key)
+        }));
+        for field in ["title", "description", "titleEn", "descriptionEn"] {
+            assert!(
+                setting[field]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty()),
+                "{key} 缺少 {field} 文案"
+            );
+        }
+        assert!(
+            defaults.get(key).and_then(Value::as_array).is_some_and(Vec::is_empty),
+            "{key} 应为 BackendSettings 默认空数组字段"
+        );
     }
 }
 
@@ -1260,6 +1454,42 @@ async fn delete_refuses_remote_and_unknown_hosts_instead_of_local_fallback() {
 }
 
 #[tokio::test]
+async fn sidebar_and_manager_share_extension_config_and_runtime_status() {
+    let temp = tempfile::tempdir().unwrap();
+    let user_dir = temp.path().join("user");
+    let package = user_dir.join("sync-demo");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(package.join("codexpp.json"), json!({
+        "id": "sync-demo", "name": "Sync demo", "version": "1.0.0",
+        "renderer": "main.js",
+        "config": {
+            "count": { "type": "number", "default": 1 },
+            "color": { "type": "string", "default": "red" }
+        }
+    }).to_string()).unwrap();
+    std::fs::write(package.join("main.js"), "window.demo = true;").unwrap();
+    let manager = UserScriptManager::new(
+        temp.path().join("builtin"), user_dir, temp.path().join("user_scripts.json"),
+    );
+    let key = "user:sync-demo";
+    manager.set_script_enabled(key, true).unwrap();
+    manager.set_extension_config(key, json!({"color":"green"}).as_object().unwrap()).unwrap();
+    let ctx = BridgeContext::new(
+        Arc::new(FakeSettings::default()),
+        Arc::new(CoreRuntimeService::new(9229, StatusStore::default()).with_user_scripts(manager.clone())),
+        Arc::new(FakeData::default()),
+    );
+    let saved = handle_bridge_request(ctx.clone(), "/user-scripts/set-config",
+        json!({"key":key, "values":{"count":2}, "merge":true})).await;
+    assert_eq!(saved["config"], json!({"count":2, "color":"green"}));
+    assert_eq!(manager.effective_extension_config(key).unwrap(), saved["config"]);
+    let listed = handle_bridge_request(ctx, "/user-scripts/list",
+        json!({"runtime_status":{"user:sync-demo":{"status":"loaded"}}})).await;
+    assert_eq!(listed["scripts"][0]["status"], "loaded");
+    assert_eq!(listed["scripts"][0]["package"]["config"], saved["config"]);
+}
+
+#[tokio::test]
 async fn user_script_inventory_merges_renderer_runtime_status() {
     let temp = tempfile::tempdir().unwrap();
     let builtin_dir = temp.path().join("builtin");
@@ -1797,6 +2027,12 @@ impl FakeSettings {
 
 #[async_trait]
 impl BridgeSettingsService for FakeSettings {
+    fn codex_home_dir(&self) -> std::path::PathBuf {
+        self.agent_pet_cache.path().join("codex")
+    }
+    fn gateway_store(&self) -> codex_plus_core::gateway::store::GatewayStore {
+        codex_plus_core::gateway::store::GatewayStore::at(self.agent_pet_cache.path().join("gateway.json"))
+    }
     fn agent_pet_cache_dir(&self) -> std::path::PathBuf {
         self.agent_pet_cache.path().join("agent-pet-cache")
     }
@@ -1862,6 +2098,7 @@ struct FakeRuntime {
     manager_payload: Mutex<Value>,
     goal_payloads: Mutex<Vec<Value>>,
     goal_reply: Mutex<Option<Result<Value, String>>>,
+    reload_unknown: Mutex<bool>,
 }
 
 impl Default for FakeRuntime {
@@ -1872,6 +2109,7 @@ impl Default for FakeRuntime {
             manager_payload: Mutex::new(json!({})),
             goal_payloads: Mutex::new(Vec::new()),
             goal_reply: Mutex::new(None),
+            reload_unknown: Mutex::new(false),
         }
     }
 }
@@ -1908,6 +2146,9 @@ impl BridgeRuntimeService for FakeRuntime {
     }
 
     async fn reload_user_scripts(&self) -> anyhow::Result<Value> {
+        if *self.reload_unknown.lock().unwrap() {
+            return Err(codex_plus_core::user_scripts::ReloadOutcomeUnknown.into());
+        }
         Ok(self.inventory(true))
     }
 
@@ -2215,4 +2456,47 @@ async fn retired_remote_routes_are_unavailable() {
             "{path}: {result}"
         );
     }
+}
+
+/// 管理器登记的宿主路由（Codex 拓展页的社区 / 我发布的 / dsh 插件）：登记后按路径分发，错误转成 failed；
+/// 没登记的路径仍是未知路径。
+#[tokio::test]
+async fn host_routes_dispatch_registered_handlers_and_map_errors() {
+    use codex_plus_core::routes::{HostRouteHandler, register_host_route};
+    let ctx = test_context();
+    let unregistered = handle_bridge_request(ctx.clone(), "/extension-market/test-host-missing", json!({})).await;
+    assert_eq!(unregistered["message"], "Unknown bridge path");
+
+    let echo: HostRouteHandler = Arc::new(|payload| Box::pin(async move { Ok(json!({ "status": "ok", "echo": payload })) }));
+    register_host_route("/extension-market/test-host-echo", echo);
+    let ok = handle_bridge_request(ctx.clone(), "/extension-market/test-host-echo", json!({ "action": "list" })).await;
+    assert_eq!(ok["echo"]["action"], "list");
+
+    let failing: HostRouteHandler = Arc::new(|_| Box::pin(async { anyhow::bail!("gh 未登录") }));
+    register_host_route("/extension-market/test-host-failing", failing);
+    let failed = handle_bridge_request(ctx, "/extension-market/test-host-failing", json!({})).await;
+    assert_eq!(failed["status"], "failed");
+    assert!(failed["message"].as_str().unwrap_or_default().contains("gh 未登录"));
+}
+
+/// Codex 里「微信连接」页的路由：连接本体在管理器进程里，由管理器登记宿主路由；
+/// 没登记（bridge 不在管理器进程里）时照实提示「管理器未运行」，而不是「未知路径」。登记后照常分发。
+#[tokio::test]
+async fn weixin_connect_route_needs_the_manager_host_route() {
+    use codex_plus_core::connect::page::BRIDGE_ROUTE;
+    use codex_plus_core::routes::{HostRouteHandler, register_host_route};
+    let ctx = test_context();
+    let missing = handle_bridge_request(ctx.clone(), BRIDGE_ROUTE, json!({ "action": "state" })).await;
+    assert_eq!(missing["status"], "failed");
+    assert!(
+        missing["message"].as_str().unwrap_or_default().contains("Codex++ 管理器未运行"),
+        "{missing}"
+    );
+
+    let echo: HostRouteHandler = Arc::new(|payload| Box::pin(async move { Ok(json!({ "status": "ok", "echo": payload })) }));
+    register_host_route(BRIDGE_ROUTE, echo);
+    let ok = handle_bridge_request(ctx, BRIDGE_ROUTE, json!({ "action": "save", "settings": { "weixinConnectSandbox": "read-only" } })).await;
+    assert_eq!(ok["status"], "ok");
+    assert_eq!(ok["echo"]["action"], "save");
+    assert_eq!(ok["echo"]["settings"]["weixinConnectSandbox"], "read-only");
 }

@@ -8,6 +8,8 @@ const declarations = source.slice(source.indexOf("  const previousCodexModelCata
   source.indexOf("  if (window.__CODEX_PLUS_TEST_SERVICE_TIER__)"));
 const functions = source.slice(source.indexOf("  function codexPlusModelUnlockEnabled()"),
   source.indexOf("  function codexPerModelContextEnabled("));
+const contextHelpers = source.slice(source.indexOf("  function codexPerModelContextEnabled("),
+  source.indexOf("  function patchAppServerModelRequestClient("));
 
 function runtime(sharedWindow: any = {}, initialSettings?: any) {
   let now = 10000;
@@ -17,6 +19,8 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
   };
   const pending: Array<{ resolve: (value: any) => void; reject: (error: Error) => void }> = [];
   const invalidated: any[] = [];
+  const events: string[] = [];
+  const diagnostics: Array<{ event: string; detail: any }> = [];
   const timers: Array<() => void> = sharedWindow.testTimers ||= [];
   const listeners: Map<string, Array<(event: any) => void>> = sharedWindow.testListeners ||= new Map();
   sharedWindow.setTimeout ||= (callback: () => void) => timers.push(callback);
@@ -38,9 +42,11 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       ? settings.relayProfiles.find((entry: any) => entry.id === settings.activeRelayId) : null,
     codexServiceTierModelFromValue: (value: any) => value,
     renderCodexPlusMenu: () => {}, scheduleCodexModelWhitelistRefresh: () => {},
-    sendCodexPlusDiagnostic: () => {},
+    codexPlusEmitExtensionEvent: (event: string) => events.push(event),
+    sendCodexPlusDiagnostic: (event: string, detail: any) => diagnostics.push({ event, detail }),
     uniqueValues: (values: any[]) => [...new Set(values.filter(value => typeof value === "string" && value.trim()))],
     readCodexAppServerPreparation: () => new Promise((resolve, reject) => pending.push({ resolve, reject })),
+    codexBridgePreparationReadTimeoutMs: 8000,
     findCodexQueryClient: () => sharedWindow.testQueryClient || ({
       getQueryCache: () => ({
         getAll: () => [...queries, { queryKey: ["threads", "local"] }],
@@ -49,8 +55,9 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       invalidateQueries: (filter: any) => invalidated.push(filter.queryKey),
     }),
   });
-  const api = vm.runInContext(`(() => {${declarations}${functions}
+  const api = vm.runInContext(`(() => {${declarations}${functions}${contextHelpers}
     return { load: loadCodexModelCatalog, refresh: refreshCodexModelCatalogForSettings,
+      runtimeContext: codexThreadRuntimeContext,
       patch: patchModelContainer, install: installModelJsonResponsePatch,
       installMessages: patchAppServerModelMessages, record: recordModelListRequest,
       patchMcp: patchMcpModelResponseData, patchAppResult: patchAppServerModelResult,
@@ -59,7 +66,7 @@ function runtime(sharedWindow: any = {}, initialSettings?: any) {
       installStatsig: patchStatsigModelWhitelist,
       catalog: () => codexModelCatalog }; })()`, context);
   return {
-    api, pending, invalidated, timers, window: sharedWindow, settings: () => settings,
+    api, pending, invalidated, diagnostics, timers, events, window: sharedWindow, settings: () => settings,
     emit: (type: string, event: any) => listeners.get(type)?.forEach(callback => callback(event)),
     tick: (ms: number) => { now += ms; },
     update: (next: any) => {
@@ -76,6 +83,25 @@ const catalog = (models: string[], metadata = {}) => ({
   sources: [{ id: "relay-profile:gateway", type: "relay_profile_model_list" }],
 });
 const settle = async () => { for (let index = 0; index < 15; index++) await Promise.resolve(); };
+
+it("refreshes on native model selection and uses the current runtime after reinjection", async () => {
+  const previous = runtime();
+  const current = runtime(previous.window);
+  await load(current, ["a/sol"]);
+  current.emit("click", { target: { closest: () => null } });
+  assert.equal(current.pending.length, 0);
+  current.emit("click", { target: { closest: (selector: string) => {
+    assert.equal(selector, '[data-model-picker-view] [role="menuitemradio"]');
+    return {};
+  } } });
+  assert.equal(previous.pending.length, 0);
+  assert.equal(current.pending.length, 1);
+  current.pending.shift()!.resolve(catalog(["b/terra"]));
+  await settle();
+  assert.deepEqual(Array.from(current.api.catalog().models), ["b/terra"]);
+  assert.equal(current.invalidated.length, 2);
+});
+
 async function load(r: ReturnType<typeof runtime>, models: string[], metadata = {}) {
   const request = r.api.load(true);
   r.pending.shift()!.resolve(catalog(models, metadata));
@@ -102,6 +128,34 @@ function queryClient(entries: Array<{ queryKey: any[]; state: { data: any } }>) 
 
 const nativeQueryKey = (host = "local", provider = "gateway") =>
   ["models", "list", host, "no-auth", 100, provider, "fixture-catalog"];
+
+it("refreshes the local provider label and config only on a source switch, before the model list", async () => {
+  const dependencies = [["config", "read-response", "local", null, "values"]];
+  const views = [
+    ["config", "user", "local"], ["config", "effective", "local", "/tmp/project", "required"],
+    ["user-saved-config", "local", null], ["gateway-oauth", "read", "0.178.0-alpha.5", "apikey", undefined],
+  ];
+  const other = [
+    ["config", "effective", "ssh:other"], ["config", "read-response", "ssh:other"],
+    ["user-saved-config", "ssh:other"], ["gateway-oauth", "read", "ssh:other"],
+    ["config", "requirements", "local"], ["accounts", "check"], ["threads", "local"],
+  ];
+  const models = nativeQueryKey();
+  const { client, pending } = queryClient([...views, ...other, ...dependencies, models]
+    .map(queryKey => ({ queryKey, state: { data: {} } })));
+  const r = runtime({ testQueryClient: client });
+  await load(r, ["a/sol"]);
+  assert.deepEqual(pending.splice(0).map(p => p.key), [models]);
+  r.update({ ...r.settings(), activeRelayId: "direct", relayProfiles: [{ id: "direct", relayMode: "pureApi" }] });
+  r.pending.shift()!.resolve({ ...catalog(["sol"]), model_provider: "direct" });
+  await settle();
+  assert.deepEqual(pending.splice(0).map(p => p.key), [...dependencies, ...views, models]);
+  r.update(r.settings());
+  r.update({ ...r.settings(), modelCatalogFingerprint: "catalog-2" });
+  r.pending.shift()!.resolve({ ...catalog(["new"]), model_provider: "direct" });
+  await settle();
+  assert.deepEqual(pending.map(p => p.key), [models]);
+});
 
 it("invalidates local queries without modifying a same-key last page", async () => {
   const local = { queryKey: nativeQueryKey(), state: { data: { data: [
@@ -180,6 +234,7 @@ it("catalog fingerprint changes bypass cache and invalidate only local model que
   assert.deepEqual(value.models.map(entry => entry.model), ["a/sol", "group/coding"]);
   assert.equal(value.defaultModel, "a/sol");
   assert.deepEqual(JSON.parse(JSON.stringify(r.invalidated)), [["models", "local"], ["models", "local"]]);
+  assert.deepEqual(r.events, ["sessionContext/changed", "sessionContext/changed"]);
   r.update({ ...r.settings(), codexAppTypingEffects: true });
   assert.equal(r.pending.length, 0);
 });
@@ -284,6 +339,24 @@ it("late responses and reinjection cannot overwrite the current configuration", 
   assert.equal(next.api.catalog().model, "a/current");
 });
 
+it("a send preparation joins a newer settings refresh instead of using the old snapshot", async () => {
+  const r = runtime();
+  const initial = r.api.load();
+  r.pending.shift()!.resolve(catalog(["a/original"]));
+  await initial;
+
+  let finished = false;
+  const preparation = r.api.load(true).then((value: any) => { finished = true; return value; });
+  const obsolete = r.pending.shift()!;
+  r.update({ ...r.settings(), modelCatalogFingerprint: "catalog-2" });
+  const newest = r.pending.shift()!;
+  obsolete.resolve(catalog(["a/original"]));
+  await settle();
+  assert.equal(finished, false);
+  newest.resolve(catalog(["a/new"]));
+  assert.equal((await preparation).model, "a/new");
+});
+
 it("failed and missing catalogs retain a successful snapshot with ten-second backoff", async () => {
   for (const status of ["failed", "missing"]) {
     const r = runtime();
@@ -325,6 +398,47 @@ it("a new supplier does not inherit a previous supplier's successful snapshot on
   await settle();
   assert.deepEqual([...r.api.catalog().models], []);
   assert.equal(r.api.catalog().status, "failed");
+});
+
+const runtimeContextCatalog = (models: string[]) => ({
+  ...catalog(models),
+  runtimeContext: { status: "ok", models: Object.fromEntries(models.map(model =>
+    [model, { model_context_window: 1000000, model_auto_compact_token_limit: 900000 }])) },
+});
+
+it("a timed-out forced refresh reuses the same supplier and fingerprint snapshot (#3137)", async () => {
+  const r = runtime();
+  const first = r.api.load(true);
+  r.pending.shift()!.resolve(runtimeContextCatalog(["a/sol"]));
+  await first;
+  const context = r.api.runtimeContext({ model: "a/sol" });
+  r.pending.shift()!.reject(new Error("Codex 桥接请求超时：/codex-model-catalog"));
+  const result = await context;
+  assert.equal(result.model, "a/sol");
+  assert.equal(result.config.model_context_window, 1000000);
+  assert.deepEqual(JSON.parse(JSON.stringify(r.diagnostics.filter(entry =>
+    entry.event === "model_catalog_snapshot_fallback"))), [{ event: "model_catalog_snapshot_fallback",
+    detail: { message: "Codex 桥接请求超时：/codex-model-catalog" } }]);
+});
+
+it("a failed forced refresh never reuses a snapshot from another fingerprint or supplier (#3137)", async () => {
+  for (const change of [
+    { modelCatalogFingerprint: "catalog-2" },
+    { activeRelayId: "other", relayProfiles: [{ id: "other", relayMode: "pureApi", modelList: "c/luna" }] },
+  ]) {
+    const r = runtime();
+    const first = r.api.load(true);
+    r.pending.shift()!.resolve(runtimeContextCatalog(["a/sol"]));
+    await first;
+    r.update({ ...r.settings(), ...change });
+    // 设置变化触发的刷新也失败，快照仍归属旧配置。
+    r.pending.shift()!.reject(new Error("unavailable"));
+    await settle();
+    const context = r.api.runtimeContext({ model: "a/sol" });
+    r.pending.shift()!.reject(new Error("timeout"));
+    await assert.rejects(context, /timeout/);
+    assert.equal(r.diagnostics.some(entry => entry.event === "model_catalog_snapshot_fallback"), false);
+  }
 });
 
 it("changes source when the active supplier keeps its ID but changes mode or protocol", async () => {
@@ -404,6 +518,48 @@ it("catalog patches respect hidden entries and never alter selected model or rea
   assert.equal(value.models[0].hidden, true);
   assert.equal(value.models[1].hidden, false);
   assert.deepEqual([...value.hiddenModels], ["group/1"]);
+});
+
+it("restores native image input after removing a text-only override with unchanged model IDs (#3723)", async () => {
+  const r = runtime();
+  const model = "gpt-6.3-astra";
+  const native = { model, hidden: false, inputModalities: ["text", "image", "audio"] };
+  const value = { hostId: "local", models: [native] };
+  await load(r, [model], { [model]: { input_modalities: ["text"] } });
+  r.api.patch(value);
+  assert.deepEqual(value.models[0].inputModalities, ["text"]);
+  await load(r, [model]);
+  r.api.patch(value);
+  assert.deepEqual(value.models[0].inputModalities, ["text", "image", "audio"]);
+  assert.equal(r.api.patch(value), false);
+});
+
+it("catalog image capability reaches native descriptors only when declared (#3042)", async () => {
+  const r = runtime();
+  await load(r, ["a/native", "a/text", "a/vision", "a/plain"], {
+    "a/native": { displayName: "Native" },
+    "a/text": { inputModalities: ["text"], supportsImageDetailOriginal: false },
+    "a/vision": { input_modalities: ["text", "image"], supports_image_detail_original: true },
+    "a/plain": { displayName: "Plain" },
+  });
+  const value = { hostId: "local", models: [
+    { model: "a/native", inputModalities: ["text", "image"], supportsImageDetailOriginal: true },
+    { model: "a/text", inputModalities: ["text", "image"], supportsImageDetailOriginal: true },
+  ] };
+  r.api.patch(value);
+  const byModel = new Map(value.models.map((entry: any) => [entry.model, entry]));
+  // 没声明：保留原生描述符的值。
+  assert.deepEqual(byModel.get("a/native").inputModalities, ["text", "image"]);
+  assert.equal(byModel.get("a/native").supportsImageDetailOriginal, true);
+  // 声明为纯文本：覆盖原生值。
+  assert.deepEqual(byModel.get("a/text").inputModalities, ["text"]);
+  assert.equal(byModel.get("a/text").supportsImageDetailOriginal, false);
+  // 注入的描述符：snake_case 声明同样生效。
+  assert.deepEqual(byModel.get("a/vision").inputModalities, ["text", "image"]);
+  assert.equal(byModel.get("a/vision").supportsImageDetailOriginal, true);
+  // 注入的描述符没声明：不替它宣称收图。
+  assert.equal("inputModalities" in byModel.get("a/plain"), false);
+  assert.equal("supportsImageDetailOriginal" in byModel.get("a/plain"), false);
 });
 
 it("recognizes only a verified local pure API multi-instance catalog when relay switching is disabled", async () => {

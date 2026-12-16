@@ -102,7 +102,11 @@ fn package_compatibility_uses_dream_skin_version_instead_of_product_version() {
     );
     assert!(validate_and_read_package(&supported, "macos").is_ok());
 
-    for minimum in ["1.5.21", "26.805.11740"] {
+    // 上游 v1.5.21 的包能导入（#3050），再往上的未来引擎版本仍要拒绝。
+    let v1_5_21 = package_bytes_with_min_client_version("macos", css, None, "", "1.5.21");
+    assert!(validate_and_read_package(&v1_5_21, "macos").is_ok());
+
+    for minimum in ["1.5.22", "26.805.11740"] {
         let bytes = package_bytes_with_min_client_version("macos", css, None, "", minimum);
         let error = validate_and_read_package(&bytes, "macos")
             .unwrap_err()
@@ -164,6 +168,33 @@ fn compiles_safe_css_into_controlled_cascade() {
     assert!(compiled.contains("background-color: #ffffff !important;"));
     assert!(compiled.contains("border-radius: 12px !important;"));
     assert!(compiled.contains("background-image: none !important;"));
+}
+
+#[test]
+fn dialog_backdrop_filter_skips_anchored_popover_hosts() {
+    // #3228：悬浮卡片的 0×0 popover 宿主带 backdrop-filter 会让卡片落到窗口左上角。
+    let compiled = compile_safe_css(
+        "[data-ds-part=\"dialog\"] { border-radius: 22px; backdrop-filter: blur(10px); }\n\
+         [data-ds-part=\"sidebar\"] { backdrop-filter: blur(8px); }",
+    )
+    .unwrap();
+    let guarded = "  [data-ds-part=\"dialog\"]:not([popover]:not([data-anchor-positioning])) {\n    \
+                   backdrop-filter: blur(10px) !important;\n  }\n";
+
+    assert!(compiled.contains(guarded), "{compiled}");
+    assert_eq!(compiled.matches("backdrop-filter: blur(10px)").count(), 1);
+    assert!(compiled.contains(
+        "  [data-ds-part=\"dialog\"] {\n    border-radius: 22px !important;\n  }\n"
+    ));
+    assert!(compiled.contains("backdrop-filter: blur(8px) !important;"));
+
+    let only_blur =
+        compile_safe_css("[data-ds-part=\"dialog\"]:hover { backdrop-filter: blur(6px); }")
+            .unwrap();
+    assert!(!only_blur.contains("[data-ds-part=\"dialog\"]:hover {"));
+    assert!(only_blur.contains(
+        "[data-ds-part=\"dialog\"]:hover:not([popover]:not([data-anchor-positioning])) {"
+    ));
 }
 
 #[test]

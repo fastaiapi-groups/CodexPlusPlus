@@ -1,22 +1,22 @@
-export type EnhancementSection = "stepwise" | "dictation";
-export type EnhancementTab = "general" | EnhancementSection;
-
 export type ManagerNavigationIntent = {
-  page: "settings" | "enhance" | "pluginMarket";
-  section?: EnhancementSection;
-};
-
-export const ENHANCEMENT_SECTION_IDS: Record<EnhancementSection, string> = {
-  stepwise: "enhance-stepwise",
-  dictation: "enhance-dictation",
+  page: "settings" | "enhance" | "pluginMarket" | "weixin" | "sessions" | "userScripts";
+  /** 旧版悬浮球 / Codex 设置页发出的分节（stepwise / dictation）；管理器忽略它，服务配置在 Codex 里编辑。 */
+  section?: string;
 };
 
 export function managerNavigationDestination(intent: ManagerNavigationIntent): {
-  route: "settings" | "enhance" | "pluginMarket";
-  section: EnhancementSection | null;
+  route: ManagerNavigationIntent["page"] | "gateway";
+  publishId?: string;
 } {
-  // 旧版悬浮球发出的 settings + section 也定位到新的增强配置页。
-  if (intent.page === "pluginMarket") return { route: "pluginMarket", section: null };
-  const section = intent.section ?? null;
-  return { route: section ? "enhance" : intent.page, section };
+  if ((intent.page === "settings" || intent.page === "enhance") && intent.section === "webSearch") return { route: "gateway" };
+  if (intent.page === "userScripts") {
+    return intent.section?.startsWith("publish:")
+      ? { route: "userScripts", publishId: intent.section.slice("publish:".length) }
+      : { route: "userScripts" };
+  }
+  if (intent.page === "pluginMarket") return { route: "pluginMarket" };
+  // Codex 里「微信连接」页的「在 Codex++ 管理工具里打开更多设置」。
+  if (intent.page === "weixin") return { route: "weixin" };
+  // 旧版悬浮球发出的 settings + section 仍落到增强页（那里提示服务配置在 Codex 里改）。
+  return { route: intent.section ? "enhance" : intent.page };
 }

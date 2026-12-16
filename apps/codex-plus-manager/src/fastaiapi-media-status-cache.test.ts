@@ -121,8 +121,10 @@ test('built-in default models match across core, panel and onboarding', () => {
 
 test('logging in is enough: usage mode, config switch and default model are set up automatically', () => {
   const account = readFileSync(new URL('./fastaiapi/Account.tsx', import.meta.url), 'utf8');
-  // 主界面挂载前把「没选过 / 只用增强功能」统一成全部功能，问卷不再弹。
-  assert.match(account, /needAgentFocusPrompt\(\) \|\| loadAgentFocus\(\) === "enhance"\) saveAgentFocus\("all"\)/);
+  // 上游 2.9 去掉了使用模式问卷；启动引导也不自动弹出（见 App 的 setupOpen 初值）。
+  const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8');
+  assert.match(app, /const \[setupOpen, setSetupOpen\] = useState\(false\);/);
+  assert.match(app, /const \[setupChecking, setSetupChecking\] = useState\(false\);/);
   assert.match(account, /export function FastAiApiGate[\s\S]{0,120}ensureUsableFocus\(\);/);
   const commands = readFileSync(new URL('../src-tauri/src/fastaiapi_commands.rs', import.meta.url), 'utf8');
   // 选模型和接入网关时自动打开供应商配置总开关。

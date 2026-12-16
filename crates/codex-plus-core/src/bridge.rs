@@ -21,8 +21,32 @@ mod native_fast;
 pub const BRIDGE_BINDING_NAME: &str = "codexSessionDeleteV2";
 const CDP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+#[derive(Debug, thiserror::Error)]
+#[error("timed out waiting for CDP command {method} id {message_id} response after {seconds}s")]
+pub(crate) struct CdpCommandTimeout {
+    method: String,
+    message_id: u64,
+    seconds: u64,
+}
+/// `Runtime.evaluate` 交给页面的脚本抛了异常，或者整段脚本根本解析不了（语法错误，此时一行也没执行）。
+#[derive(Debug, thiserror::Error)]
+#[error("Runtime.evaluate raised an exception: {0}")]
+pub(crate) struct RuntimeEvaluateException(Value);
+
+impl RuntimeEvaluateException {
+    /// 异常的第一行说明（如 `SyntaxError: Unexpected token ';'`），后面的调用栈不要。
+    pub(crate) fn summary(&self) -> &str {
+        let description = self
+            .0
+            .pointer("/exception/description")
+            .and_then(Value::as_str)
+            .or_else(|| self.0.get("text").and_then(Value::as_str))
+            .unwrap_or("renderer exception");
+        description.lines().next().unwrap_or(description)
+    }
+}
 // 25MiB 音频的 base64 与 JSON 封装约 33.4MiB；限制单 frame 和完整 message 的内存上限。
-const CDP_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
+pub const CDP_MAX_MESSAGE_BYTES: usize = 40 * 1024 * 1024;
 /// 陈旧会话的 generation 轮询间隔。旧会话只会在"socket 再收到消息"时走到循环顶部的
 /// generation 检查；bridge 失效场景下旧 socket 不会再有任何消息，没有这个轮询，
 /// 被顶替的会话会带着 Runtime.enable 订阅和脚本注册无限期滞留。
@@ -66,16 +90,23 @@ fn next_bridge_generation(target: &str) -> BridgeGeneration {
 }
 
 fn publish_bridge_generation(generation: &BridgeGeneration) -> bool {
-    let mut generations = CURRENT_BRIDGE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if generations
-        .get(&generation.target)
-        .is_some_and(|current| *current > generation.id)
-    {
-        return false;
+    let previous = {
+        let mut generations = CURRENT_BRIDGE_GENERATIONS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if generations
+            .get(&generation.target)
+            .is_some_and(|current| *current > generation.id)
+        {
+            return false;
+        }
+        generations.insert(generation.target.clone(), generation.id)
+    };
+    if let Some(old_id) = previous {
+        if old_id != generation.id {
+            release_capture_generation(old_id);
+        }
     }
-    generations.insert(generation.target.clone(), generation.id);
     true
 }
 
@@ -97,6 +128,8 @@ fn release_bridge_generation(generation: &BridgeGeneration) {
     {
         generations.remove(&generation.target);
     }
+    drop(generations);
+    release_capture_generation(generation.id);
 }
 
 pub fn build_bridge_script(binding_name: &str) -> String {
@@ -575,6 +608,9 @@ async fn install_isolated_api_quota_gate_target_url(
         biased;
         _ = shutdown.wait_for(|stop| *stop) => Ok(()),
         result = async {
+            // 先 Page.enable：下面登记的新文档脚本只有本连接启用了 Page 域，页面刷新后才会执行（见 install_bridge）。
+            // 不发的话刷新后的页面里没有额度策略，而这条连接并不会因刷新而断开重装，发送键就一直锁着。
+            session.send_command(next_message_id(), "Page.enable", json!({})).await?;
             session.send_command(next_message_id(), "Runtime.enable", json!({})).await?;
             binding_added = true;
             session.send_command(
@@ -714,6 +750,142 @@ pub fn parse_app_server_client_capture_location(value: &Value) -> Option<(String
     Some((url_regex, line_number as u32, column_number as u32))
 }
 
+/// 与渲染层 `codexAppServerClientCaptureMarker` / `Anchor` 相同（00-prelude.js）。
+const APP_SERVER_CLIENT_CAPTURE_MARKER: &str = "AppServerRequestClient is missing a message dispatcher";
+const APP_SERVER_CLIENT_CAPTURE_ANCHOR: &str = "async sendRequest(";
+/// 记录的资产脚本上限；新版 Codex 一页通常加载一两百个，按需 chunk 再多也够用。
+const PARSED_ASSET_SCRIPT_LIMIT: usize = 16_384;
+/// 渲染层迟迟报不出坐标时，改由调试器按内容找（#3052）：先给渲染层一点时间，之后定期重试，
+/// 因为类所在的按需 chunk 可能还没加载。
+const APP_SERVER_CLIENT_DEBUGGER_LOCATE_AFTER: Duration = Duration::from_secs(8);
+const APP_SERVER_CLIENT_DEBUGGER_LOCATE_INTERVAL: Duration = Duration::from_secs(15);
+const APP_SERVER_CLIENT_DEBUGGER_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+const APP_SERVER_CLIENT_DEBUGGER_SOURCE_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn is_codex_asset_script_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or("");
+    path.contains("/assets/") && path.ends_with(".js")
+}
+
+/// 按 JS 正则字面量转义，与渲染层 `hit.url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")` 一致。
+fn escape_js_regex(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if ".*+?^${}()|[]\\".contains(ch) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// 在脚本源码里找 `AppServerRequestClient.sendRequest` 方法体的 `{`，返回 V8 断点坐标
+/// （行号从 0 起，列按 UTF-16 计）。规则与渲染层 `locateCodexAppServerClientBreakpoint` 相同。
+pub fn locate_app_server_client_send_request(source: &str) -> Option<(u32, u32)> {
+    let marker = source.find(APP_SERVER_CLIENT_CAPTURE_MARKER)?;
+    let anchor = source[..marker].rfind(APP_SERVER_CLIENT_CAPTURE_ANCHOR)?;
+    // 渲染层按 UTF-16 距离判 220，这里按字节；锚点和标记之间是 ASCII 代码，两者一致。
+    if marker - anchor > 220 {
+        return None;
+    }
+    let brace = anchor + source[anchor..].find('{')?;
+    let before = &source[..brace];
+    let line = before.bytes().filter(|byte| *byte == b'\n').count();
+    let line_start = before.rfind('\n').map_or(0, |index| index + 1);
+    let column: usize = before[line_start..].chars().map(char::len_utf16).sum();
+    Some((u32::try_from(line).ok()?, u32::try_from(column).ok()?))
+}
+
+/// 渲染层只能看到入口脚本：新版 Codex 走 `app://` 协议，资源计时里没有记录，
+/// 类所在的按需 chunk 永远进不了候选（#3052）。调试器的 `scriptParsed` 能列出所有已加载脚本，
+/// 逐个按标记文本搜，命中后算出与渲染层相同格式的坐标。没找到时关掉调试器，下次重新 enable 会重放全部脚本。
+async fn locate_app_server_client_via_debugger<S>(
+    session: &mut CdpSession<S>,
+    generation: &BridgeGeneration,
+) -> anyhow::Result<Option<(String, u32, u32)>>
+where
+    S: SinkExt<Message>
+        + StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin
+        + Send,
+    <S as futures_util::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
+{
+    session.parsed_asset_scripts.clear();
+    if !enable_app_server_client_capture_debugger(
+        session,
+        generation,
+        APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT,
+        APP_SERVER_CLIENT_CAPTURE_ENABLE_RETRY_DELAY,
+    )
+    .await?
+    {
+        return Ok(None);
+    }
+    let scripts = std::mem::take(&mut session.parsed_asset_scripts);
+    let mut found = None;
+    // 类在按需加载的大 chunk 里，通常排在入口脚本之后，倒着搜更快命中。
+    for (script_id, url) in scripts.iter().rev() {
+        if !bridge_generation_is_current(generation) {
+            break;
+        }
+        let Ok(reply) = session
+            .send_command_with_timeout(
+                next_message_id(),
+                "Debugger.searchInContent",
+                json!({ "scriptId": script_id, "query": APP_SERVER_CLIENT_CAPTURE_MARKER }),
+                APP_SERVER_CLIENT_DEBUGGER_SEARCH_TIMEOUT,
+            )
+            .await
+        else {
+            continue;
+        };
+        if reply
+            .pointer("/result/result")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            continue;
+        }
+        let Ok(source) = session
+            .send_command_with_timeout(
+                next_message_id(),
+                "Debugger.getScriptSource",
+                json!({ "scriptId": script_id }),
+                APP_SERVER_CLIENT_DEBUGGER_SOURCE_TIMEOUT,
+            )
+            .await
+        else {
+            continue;
+        };
+        let Some(text) = source.pointer("/result/scriptSource").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some((line, column)) = locate_app_server_client_send_request(text) {
+            found = Some((url.clone(), line, column));
+            break;
+        }
+    }
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "bridge.app_server_client_debugger_locate",
+        json!({
+            "scripts": scripts.len(),
+            "found": found.is_some(),
+            "asset": found.as_ref().map(|(url, _, _)| url.rsplit('/').next().unwrap_or("").to_string()),
+        }),
+    );
+    if found.is_none() {
+        let _ = session
+            .send_command_with_timeout(
+                next_message_id(),
+                "Debugger.disable",
+                json!({}),
+                APP_SERVER_CLIENT_CAPTURE_CLEANUP_TIMEOUT,
+            )
+            .await;
+    }
+    Ok(found.map(|(url, line, column)| (escape_js_regex(&url), line, column)))
+}
+
 const APP_SERVER_CLIENT_CAPTURE_LOCATION_TIMEOUT: Duration = Duration::from_secs(90);
 const APP_SERVER_CLIENT_CAPTURE_LOCATION_POLL: Duration = Duration::from_secs(2);
 const APP_SERVER_CLIENT_CAPTURE_WATCH_CAP: Duration = Duration::from_secs(8 * 60 * 60);
@@ -779,17 +951,33 @@ where
 }
 
 fn spawn_app_server_client_capture(websocket_url: &str, generation: BridgeGeneration) {
-    spawn_app_server_client_capture_with(websocket_url, generation, false);
+    spawn_app_server_client_capture_with(websocket_url, generation, false, false);
 }
 
-/// 同一桥接代际里已按需开过捕获的代际号，避免拓展反复请求时叠出多个调试会话。
-static ON_DEMAND_CAPTURE_GENERATIONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<u64>>> =
-    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+/// 同一桥接代际里已启动捕获（无论是桥接启动还是按需请求）的代际号。
+/// 保证同一代际最多开一套 CDP Debugger，避免两套调试器在同一断点上竞争 pause/resume 把渲染页卡死（#3447）。
+static ACTIVE_CAPTURE_GENERATIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+fn try_claim_capture_generation(id: u64) -> bool {
+    ACTIVE_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id)
+}
+
+fn release_capture_generation(id: u64) {
+    ACTIVE_CAPTURE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&id);
+}
 
 /// 拓展挂了 `codex/request` 中间件、而客户端类还没捕获时，由渲染层经内部路由请求补开捕获。
 ///
 /// 平时捕获只在「模型白名单解锁 / 会话删除」开启时于桥接连接那一刻启动；这里复用该页面
-/// 当前的桥接代际，页面重载后循环随代际退出。每个代际最多开一次。返回是否真的新开了。
+/// 当前的桥接代际，页面重载后循环随代际退出。每个代际（含启动捕获与按需捕获）最多开一次。返回是否真的新开了。
 pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
     let Some(id) = CURRENT_BRIDGE_GENERATIONS
         .lock()
@@ -799,25 +987,28 @@ pub fn request_app_server_client_capture(websocket_url: &str) -> bool {
     else {
         return false;
     };
-    if !ON_DEMAND_CAPTURE_GENERATIONS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(id)
-    {
+    if !try_claim_capture_generation(id) {
         return false;
     }
     let generation = BridgeGeneration {
         target: websocket_url.to_string(),
         id,
     };
-    spawn_app_server_client_capture_with(websocket_url, generation, true);
+    spawn_app_server_client_capture_with(websocket_url, generation, true, true);
     true
 }
 
-fn spawn_app_server_client_capture_with(websocket_url: &str, generation: BridgeGeneration, force: bool) {
+fn spawn_app_server_client_capture_with(
+    websocket_url: &str,
+    generation: BridgeGeneration,
+    force: bool,
+    already_claimed: bool,
+) {
     let websocket_url = websocket_url.to_string();
     tokio::spawn(async move {
-        if let Err(error) = run_app_server_client_capture(&websocket_url, generation, force).await {
+        if let Err(error) =
+            run_app_server_client_capture(&websocket_url, generation, force, already_claimed).await
+        {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "bridge.app_server_client_capture_failed",
                 json!({ "message": format!("{error:#}") }),
@@ -830,45 +1021,82 @@ async fn run_app_server_client_capture(
     websocket_url: &str,
     generation: BridgeGeneration,
     force: bool,
+    already_claimed: bool,
 ) -> anyhow::Result<()> {
     // 模型白名单解锁被拓展顶替时按「关」处理（会话删除仍可能需要捕获）。
     let settings = crate::builtin_takeover::load_effective_settings().unwrap_or_default();
     if !force && !settings.codex_app_model_whitelist_unlock && !settings.codex_app_session_delete {
         return Ok(());
     }
+    // 只有确认要启动捕获时才占住该代际（开关全关时不占位，允许后续拓展按需补开）；
+    // 若已被按需请求抢先占住，则直接退出，避免同一代际叠出两套 Debugger。
+    if !already_claimed && !try_claim_capture_generation(generation.id) {
+        return Ok(());
+    }
     let socket = connect_cdp_websocket(websocket_url).await?;
     let mut session = CdpSession::new(socket);
-    let probe_script = if crate::native_predictions::native_modules_requested(&settings) {
+    let native_modules = crate::native_predictions::native_modules_requested(&settings);
+    let probe_script = if native_modules {
         "window.__codexPlusNativeFastAssetPatchReady===true&&['armed','patched'].includes(window.__codexPlusNativeFastPatchState)&&window.__codexPlusNativeFastCompiled!=='v1'?null:JSON.stringify(window.__codexPlusAppServerClientCapture||null)"
     } else {
         app_server_client_capture_probe_script()
     };
+    // 调试器兜底也要守同一道门：原生 Fast 资产补丁就绪但还没编译好时，类所在脚本即将被替换，先别下断点。
+    let debugger_locate_gate = native_modules.then_some(
+        "!(window.__codexPlusNativeFastAssetPatchReady===true&&['armed','patched'].includes(window.__codexPlusNativeFastPatchState)&&window.__codexPlusNativeFastCompiled!=='v1')",
+    );
+    let started = tokio::time::Instant::now();
+    let mut last_debugger_locate: Option<tokio::time::Instant> = None;
     let location_wait = async {
         loop {
             if !bridge_generation_is_current(&generation) {
                 return None;
             }
             tokio::time::sleep(APP_SERVER_CLIENT_CAPTURE_LOCATION_POLL).await;
-            let Ok(response) = session
+            if let Ok(response) = session
                 .send_command(
                     next_message_id(),
                     "Runtime.evaluate",
                     runtime_evaluate_params(probe_script),
                 )
                 .await
-            else {
-                continue;
-            };
-            let Some(text) = response
-                .pointer("/result/result/value")
-                .and_then(Value::as_str)
-            else {
-                continue;
-            };
-            if let Some(location) =
-                parse_app_server_client_capture_location(&Value::String(text.to_string()))
             {
-                return Some(location);
+                if let Some(location) = response
+                    .pointer("/result/result/value")
+                    .and_then(Value::as_str)
+                    .and_then(|text| {
+                        parse_app_server_client_capture_location(&Value::String(text.to_string()))
+                    })
+                {
+                    return Some(location);
+                }
+            }
+            // 渲染层还给不出坐标：可能是新版产物让它看不到类所在的 chunk（#3052），由调试器按内容找。
+            let now = tokio::time::Instant::now();
+            let due = now.duration_since(started) >= APP_SERVER_CLIENT_DEBUGGER_LOCATE_AFTER
+                && last_debugger_locate
+                    .is_none_or(|at| now.duration_since(at) >= APP_SERVER_CLIENT_DEBUGGER_LOCATE_INTERVAL);
+            let gate_open = due && match debugger_locate_gate {
+                None => true,
+                Some(gate) => session
+                    .send_command(next_message_id(), "Runtime.evaluate", runtime_evaluate_params(gate))
+                    .await
+                    .ok()
+                    .and_then(|response| response.pointer("/result/result/value").and_then(Value::as_bool))
+                    == Some(true),
+            };
+            if gate_open {
+                last_debugger_locate = Some(now);
+                match locate_app_server_client_via_debugger(&mut session, &generation).await {
+                    Ok(Some(location)) => return Some(location),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "bridge.app_server_client_debugger_locate_failed",
+                            json!({ "message": format!("{error:#}") }),
+                        );
+                    }
+                }
             }
         }
     };
@@ -925,6 +1153,38 @@ fn paused_hit_fingerprint(message: &Value) -> Option<[u8; 32]> {
         .then(|| breakpoint_fingerprint(first))
 }
 
+fn is_cdp_connection_closed_error(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if let Some(ws) = cause.downcast_ref::<tokio_tungstenite::tungstenite::Error>() {
+            match ws {
+                tokio_tungstenite::tungstenite::Error::ConnectionClosed
+                | tokio_tungstenite::tungstenite::Error::AlreadyClosed => return true,
+                tokio_tungstenite::tungstenite::Error::Protocol(
+                    tokio_tungstenite::tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ) => return true,
+                tokio_tungstenite::tungstenite::Error::Io(io)
+                    if matches!(
+                        io.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let text = cause.to_string();
+        if text.contains("Connection reset without closing handshake")
+            || text.contains("Trying to work with closed connection")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 async fn capture_app_server_client_at_location<S>(
     session: &mut CdpSession<S>,
     generation: &BridgeGeneration,
@@ -941,6 +1201,7 @@ where
     <S as futures_util::Sink<Message>>::Error: std::error::Error + Send + Sync + 'static,
 {
     let mut state = CaptureDebuggerState::default();
+    let mut peer_closed = false;
     let result: anyhow::Result<bool> = async {
         if !enable_app_server_client_capture_debugger(
             session, generation, APP_SERVER_CLIENT_CAPTURE_ENABLE_TIMEOUT,
@@ -967,7 +1228,18 @@ where
                 _ = wait_for_stale_bridge_generation(generation) => break,
             };
             let Ok(message) = message else { break; };
-            let Some(message) = message? else { break; };
+            let message = match message {
+                Ok(Some(message)) => message,
+                Ok(None) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) if is_cdp_connection_closed_error(&error) => {
+                    peer_closed = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
             if !capture_owns_pause(&message, state.breakpoint_id.as_deref())
                 || !session.current_pause_is_owned(state.breakpoint_id.as_deref()) { continue; }
             let evaluation: anyhow::Result<()> = async {
@@ -1000,6 +1272,11 @@ where
         }
         Ok(captured_once)
     }.await;
+    // 页面/应用关闭导致 CDP WebSocket 已断开时，对端会话已自动释放，不再往关闭的连接发
+    // `Debugger.removeBreakpoint`/`Debugger.disable`，避免误报 `capture_failed`（#3619）。
+    if peer_closed {
+        return result;
+    }
     let cleanup = tokio::time::timeout(
         cleanup_timeout,
         cleanup_capture_debugger(
@@ -1096,15 +1373,15 @@ pub async fn install_bridge(
     let generation = next_bridge_generation(websocket_url);
     session = session.with_generation(generation.clone());
     let mut registered_script_ids = Vec::new();
-    let native_modules_requested = crate::builtin_takeover::load_effective_settings()
-        .is_ok_and(|settings| crate::native_predictions::native_modules_requested(&settings));
 
     let install_result: anyhow::Result<()> = async {
-        if native_modules_requested {
-            session
-                .send_command(next_message_id(), "Page.enable", json!({}))
-                .await?;
-        }
+        // 必须先 Page.enable：下面用 Page.addScriptToEvaluateOnNewDocument 登记的脚本，只有本连接启用了 Page 域，
+        // 页面刷新后才会真的执行（在 Codex 26.11 的 Chromium 158 上实测：不发就不执行）。以前只在开了原生 Fast /
+        // 输入预测时才发，默认设置下页面一刷新 Codex++ 的注入就整个没了，要等看门狗几秒后重新注入；
+        // 拓展的 preload（要赶在 Codex 自己的脚本之前）也因此根本跑不到。
+        session
+            .send_command(next_message_id(), "Page.enable", json!({}))
+            .await?;
         session.send_command(1, "Runtime.enable", json!({})).await?;
         session
             .send_command(2, "Runtime.removeBinding", json!({ "name": binding_name }))
@@ -1176,17 +1453,12 @@ pub async fn install_bridge(
         json!({ "generation": generation.id }),
     );
 
-    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "bridge.native_fast_interceptor_failed",
-            json!({ "message": error.to_string() }),
-        );
-    }
-    spawn_app_server_client_capture(websocket_url, generation.clone());
-
+    // 拓展的启动请求可以先响应，模块探测在独立的 CDP 连接上进行。
+    let binding_generation = generation.clone();
     let mut pending_calls = FuturesUnordered::new();
     session.enqueue_binding_calls(&mut pending_calls);
     tokio::spawn(async move {
+        let generation = binding_generation;
         loop {
             if !bridge_generation_is_current(&generation) {
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -1223,6 +1495,16 @@ pub async fn install_bridge(
         session.close().await;
         release_bridge_generation(&generation);
     });
+
+    if let Err(error) = native_fast::install(websocket_url, generation.clone()).await {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "bridge.native_fast_interceptor_failed",
+            json!({ "message": error.to_string() }),
+        );
+    }
+    if bridge_generation_is_current(&generation) {
+        spawn_app_server_client_capture(websocket_url, generation);
+    }
 
     Ok(())
 }
@@ -1280,7 +1562,8 @@ fn cdp_websocket_config() -> WebSocketConfig {
         .max_frame_size(Some(CDP_MAX_MESSAGE_BYTES))
 }
 
-async fn connect_cdp_websocket(
+/// 连 CDP WebSocket（校验地址是本机调试端口）。远程控制的桌面镜像也用它。
+pub(crate) async fn connect_cdp_websocket(
     websocket_url: &str,
 ) -> anyhow::Result<
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
@@ -1315,6 +1598,8 @@ struct CdpSession<S> {
     paused_event_bytes: usize,
     pause_epoch: u64,
     current_pause_hit: Option<[u8; 32]>,
+    /// 开着 Debugger 时收到的 Codex 资产脚本 `(scriptId, url)`，供按内容定位客户端类用（#3052）。
+    parsed_asset_scripts: Vec<(String, String)>,
     handler: Option<BridgeHandler>,
     generation: Option<BridgeGeneration>,
 }
@@ -1337,6 +1622,7 @@ where
             paused_event_bytes: 0,
             pause_epoch: 0,
             current_pause_hit: None,
+            parsed_asset_scripts: Vec::new(),
             handler: None,
             generation: None,
         }
@@ -1418,12 +1704,11 @@ where
             self.wait_for_id(message_id, method.to_string()).await
         })
         .await
-        .with_context(|| {
-            format!(
-                "timed out waiting for CDP command {method} id {message_id} response after {}s",
-                timeout.as_secs()
-            )
-        })?
+        .map_err(|error| anyhow::Error::new(error).context(CdpCommandTimeout {
+            method: method.to_string(),
+            message_id,
+            seconds: timeout.as_secs(),
+        }))?
     }
 
     async fn send_command_without_wait(
@@ -1503,6 +1788,19 @@ where
                 self.current_pause_hit = paused_hit_fingerprint(&value);
             }
             Some("Debugger.resumed") => self.clear_pause_if_epoch(self.pause_epoch),
+            Some("Debugger.scriptParsed") => {
+                // 只记 Codex 自己的资产脚本，且有上限：新版有上万个按需 chunk，不能无限攒。
+                if let (Some(id), Some(url)) = (
+                    value.pointer("/params/scriptId").and_then(Value::as_str),
+                    value.pointer("/params/url").and_then(Value::as_str),
+                ) {
+                    if is_codex_asset_script_url(url)
+                        && self.parsed_asset_scripts.len() < PARSED_ASSET_SCRIPT_LIMIT
+                    {
+                        self.parsed_asset_scripts.push((id.to_string(), url.to_string()));
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -1744,7 +2042,7 @@ fn ensure_runtime_evaluate_succeeded(response: Value) -> anyhow::Result<Value> {
         .get("result")
         .and_then(|result| result.get("exceptionDetails"))
     {
-        bail!("Runtime.evaluate raised an exception: {exception}");
+        return Err(RuntimeEvaluateException(exception.clone()).into());
     }
     Ok(response)
 }
@@ -1969,7 +2267,7 @@ mod native_quota_lifecycle_tests {
     async fn native_quota_cancellation_during_initialization_closes_session() {
         assert_eq!(
             cancelled_session("Runtime.enable").await,
-            ["Runtime.enable"]
+            ["Page.enable", "Runtime.enable"]
         );
     }
 
@@ -1988,6 +2286,7 @@ mod native_quota_lifecycle_tests {
         assert_eq!(
             commands,
             [
+                "Page.enable",
                 "Runtime.enable",
                 "Runtime.addBinding",
                 "Page.addScriptToEvaluateOnNewDocument",
@@ -2435,6 +2734,113 @@ assert.equal(run(new AppServerClient(), null), false);
         server.await.unwrap();
     }
 
+    #[test]
+    fn debugger_locate_matches_renderer_coordinates() {
+        // 与 locateCodexAppServerClientBreakpoint 同规则：行从 0 起、列按 UTF-16，指向方法体的 `{`。
+        let source = "first line\n\
+            const 中文=\"😀\";class A{async sendRequest(e,t,n){if(null==this.dispatchMessage)throw Error(\"AppServerRequestClient is missing a message dispatcher\")}}";
+        let (line, column) = locate_app_server_client_send_request(source).unwrap();
+        assert_eq!(line, 1);
+        let second_line = source.split('\n').nth(1).unwrap();
+        // 方法体的 `{` 紧跟在参数表 `)` 后面；前面的中文和 emoji 让字节列与 UTF-16 列不同。
+        let brace = second_line.find("){if(null").unwrap() + 1;
+        let expected: usize = second_line[..brace].chars().map(char::len_utf16).sum();
+        assert_eq!(column as usize, expected);
+        // 锚点离标记太远（不是同一个方法）或缺失时不能乱定位。
+        let far = format!("async sendRequest(){{{}}}AppServerRequestClient is missing a message dispatcher", "x".repeat(300));
+        assert_eq!(locate_app_server_client_send_request(&far), None);
+        assert_eq!(locate_app_server_client_send_request("no marker here"), None);
+    }
+
+    #[test]
+    fn debugger_locate_helpers_escape_urls_and_filter_assets() {
+        assert_eq!(
+            escape_js_regex("app://-/assets/async/739301.37a39f26d6.js"),
+            "app://-/assets/async/739301\\.37a39f26d6\\.js"
+        );
+        assert_eq!(escape_js_regex("a+b(c)[d]{e}|f^g$h?i*j\\k"), "a\\+b\\(c\\)\\[d\\]\\{e\\}\\|f\\^g\\$h\\?i\\*j\\\\k");
+        assert!(is_codex_asset_script_url("app://-/assets/async/739301.37a39f26d6.js"));
+        assert!(is_codex_asset_script_url("app://-/assets/app-shared-AbC.js?v=1"));
+        assert!(!is_codex_asset_script_url("blob:app://-/1234"));
+        assert!(!is_codex_asset_script_url("app://-/index.html"));
+        assert!(!is_codex_asset_script_url(""));
+    }
+
+
+    /// #3052：Codex 26.1106 的类在按需 chunk 里，渲染层看不到；调试器按 scriptParsed 列出的脚本逐个搜。
+    #[tokio::test]
+    async fn debugger_locate_finds_client_in_lazily_loaded_chunk() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let generation = next_bridge_generation(&format!("capture-locate-{address}"));
+        assert!(publish_bridge_generation(&generation));
+        let chunk_source = "x\nclass C{async sendRequest(e){if(null==this.dispatchMessage)throw Error(\"AppServerRequestClient is missing a message dispatcher\")}}";
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut searched = Vec::new();
+            loop {
+                let Some(Ok(message)) = socket.next().await else { break };
+                let Ok(text) = message.to_text() else { break };
+                let command: Value = serde_json::from_str(text).unwrap();
+                let id = command["id"].clone();
+                let reply = match command["method"].as_str().unwrap() {
+                    "Debugger.enable" => {
+                        // 真实 Chrome 在 enable 回包之前重放已加载脚本；非资产脚本要被过滤掉。
+                        for (script_id, url) in [
+                            ("1", "app://-/index.html"),
+                            ("2", "app://-/assets/782259.7a3e865ee5.js"),
+                            ("3", "app://-/assets/async/739301.37a39f26d6.js"),
+                            ("4", "blob:app://-/abcd"),
+                        ] {
+                            socket.send(Message::Text(json!({
+                                "method": "Debugger.scriptParsed",
+                                "params": { "scriptId": script_id, "url": url }
+                            }).to_string().into())).await.unwrap();
+                        }
+                        json!({ "id": id, "result": { "debuggerId": "mock" } })
+                    }
+                    "Debugger.searchInContent" => {
+                        let script_id = command["params"]["scriptId"].as_str().unwrap().to_string();
+                        assert_eq!(command["params"]["query"], APP_SERVER_CLIENT_CAPTURE_MARKER);
+                        searched.push(script_id.clone());
+                        let matches = if script_id == "3" {
+                            json!([{ "lineNumber": 1, "lineContent": "" }])
+                        } else {
+                            json!([])
+                        };
+                        json!({ "id": id, "result": { "result": matches } })
+                    }
+                    "Debugger.getScriptSource" => {
+                        assert_eq!(command["params"]["scriptId"], "3");
+                        json!({ "id": id, "result": { "scriptSource": chunk_source } })
+                    }
+                    other => panic!("unexpected command {other}"),
+                };
+                socket.send(Message::Text(reply.to_string().into())).await.unwrap();
+                if command["method"] == "Debugger.getScriptSource" {
+                    break;
+                }
+            }
+            // 只搜资产脚本，倒序：按需 chunk 先于入口脚本。
+            assert_eq!(searched, vec!["3".to_string()]);
+        });
+        let socket = connect_cdp_websocket(&format!("ws://{address}/devtools/page/capture-locate"))
+            .await
+            .unwrap();
+        let mut session = CdpSession::new(socket);
+        let location = locate_app_server_client_via_debugger(&mut session, &generation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(location.0, "app://-/assets/async/739301\\.37a39f26d6\\.js");
+        assert_eq!((location.1, location.2), locate_app_server_client_send_request(chunk_source).unwrap());
+        server.await.unwrap();
+        release_bridge_generation(&generation);
+    }
+
     #[tokio::test]
     async fn capture_enable_retries_timeout_and_accepts_late_response() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
@@ -2668,5 +3074,71 @@ mod websocket_size_tests {
         assert!(received.is_text());
         assert_eq!(received.len(), payload_bytes);
         sender.await.unwrap();
+    }
+
+    #[test]
+    fn capture_generation_claim_blocks_duplicate_on_demand_debugger() {
+        let target = "ws://127.0.0.1:0/devtools/page/capture-dedup-test";
+        let generation = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&generation));
+        // 模拟桥接启动捕获已占住该代际，后续按需请求必须被拦截，不再叠开第二套 Debugger。
+        assert!(try_claim_capture_generation(generation.id));
+        assert!(!request_app_server_client_capture(target));
+        assert!(!try_claim_capture_generation(generation.id));
+
+        // 释放代际后旧记录被清理，新代际可正常占位。
+        release_bridge_generation(&generation);
+        let next = next_bridge_generation(target);
+        assert!(publish_bridge_generation(&next));
+        assert!(try_claim_capture_generation(next.id));
+        release_bridge_generation(&next);
+    }
+
+    #[tokio::test]
+    async fn capture_session_exits_cleanly_when_peer_resets_websocket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let target = format!("ws://{address}/devtools/page/capture-peer-reset");
+        let generation = next_bridge_generation(&target);
+        assert!(publish_bridge_generation(&generation));
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let reply = match method {
+                    "Debugger.enable" => json!({ "id": id, "result": { "debuggerId": "dbg-1" } }),
+                    "Debugger.setBreakpointByUrl" => {
+                        json!({ "id": id, "result": { "breakpointId": "bp-1" } })
+                    }
+                    other => panic!("对端断开后不应继续发送清理命令: {other}"),
+                };
+                socket
+                    .send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+                if method == "Debugger.setBreakpointByUrl" {
+                    // 模拟页面/应用直接退出，未经 closing handshake 断开 TCP 连接。
+                    drop(socket);
+                    break;
+                }
+            }
+        });
+        let socket = connect_cdp_websocket(&target).await.unwrap();
+        let mut session = CdpSession::new(socket);
+        let result = capture_app_server_client_at_location(
+            &mut session,
+            &generation,
+            ("app-bundle".to_string(), 1, 24),
+            Duration::from_millis(200),
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        )
+        .await;
+        server.await.unwrap();
+        release_bridge_generation(&generation);
+        assert_eq!(result.unwrap(), false);
     }
 }

@@ -2,14 +2,19 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  compactionNote,
+  parseCompactionNote,
   ownPickerSection,
   visibleOwnModels,
   defaultProviderAgents,
   glanceAgents,
   skippedAgents,
+  poolExcludeToggle,
   isDirectProxy,
   proxyAddressError,
   agentModels,
+  appendGroupMembers,
+  batchMemberRows,
   bindingFromDraft,
   blankBinding,
   connectedAgents,
@@ -17,7 +22,6 @@ import {
   draftFromBinding,
   formatRemaining,
   keyLabel,
-  activeSponsorIds,
   gatewayPresets,
   groupModelId,
   groupDisplayName,
@@ -25,6 +29,7 @@ import {
   memberStatus,
   modelDispatch,
   modelDisplay,
+  qualifiedProvider,
   prettyModelName,
   modelRoutable,
   parseContextWindow,
@@ -34,6 +39,8 @@ import {
   foreignCompactionDropped,
   FOREIGN_COMPACTION_DROPPED_REASON,
   pickerSections,
+  strictTargetAvailable,
+  memoryTargetFromPicker,
   presetAdded,
   presetHost,
   providerDraftFromEntry,
@@ -46,11 +53,17 @@ import {
   disabledGroup,
   validateDraft,
   validateProviderDraft,
+  imageModelLabel,
+  quotaEntries,
+  quotaSupported,
+  groupsForAgent,
   type GatewayAgentView,
   type GatewayPayload,
 } from "./gateway-model.ts";
+import type { ProviderPreset } from "./presets.ts";
+import { appDeclarationSource, readAppSource } from "./app-source.test-helper.ts";
 
-const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const app = readAppSource();
 const lib = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
 
 function payload(): GatewayPayload {
@@ -108,6 +121,22 @@ test("Agent 能用的模型：池里打开的供应商的模型 + 有成员的�
   assert.equal(modelRoutable(payload(), "nope"), false);
 });
 
+test("按 Agent 读取模型组：Codex 独立组优先，共享组作为未单独配置时的回退", () => {
+  assert.deepEqual(groupsForAgent(payload(), "codex").map((group) => group.id), ["daily"]);
+  const data = payload();
+  data.agentGroups = [{
+    agent: "codex",
+    name: "Codex",
+    connected: true,
+    customized: true,
+    groups: [{ id: "codex-review", name: "Codex Review", mode: "inOrder", members: [{ model: "deepseek/deepseek-v4-pro", weight: 1 }] }],
+    unavailable: {},
+  }];
+
+  assert.deepEqual(groupsForAgent(data, "codex").map((group) => group.id), ["codex-review"]);
+  assert.deepEqual(groupsForAgent(data, "claude").map((group) => group.id), ["daily"]);
+});
+
 test("校验：池里要有能用的供应商，模型要能路由，窗口格式正确", () => {
   const data = payload();
   const base = draftFromBinding(undefined);
@@ -115,22 +144,35 @@ test("校验：池里要有能用的供应商，模型要能路由，窗口格�
   assert.equal(validateDraft({ ...base, model: "glm-5.3" }, data), null);
   assert.equal(validateDraft({ ...base, model: "group/daily" }, data), null);
   assert.equal(validateDraft({ ...base, model: "deepseek/deepseek-v5" }, data), null);
-  assert.equal(validateDraft({ ...base, model: "nope" }, data), "供应商池里没有这个模型");
-  assert.equal(validateDraft({ ...base, poolExclude: ["deepseek", "glm", "bare"] }, data), "供应商池是空的，先到「供应商」里添加");
+  assert.equal(validateDraft({ ...base, model: "nope" }, data), "共享供应商里没有这个模型");
+  assert.equal(validateDraft({ ...base, poolExclude: ["deepseek", "glm", "bare"] }, data), "共享供应商是空的，先在「共享供应商」里添加供应商");
   assert.equal(validateDraft({ ...base, contextWindow: "12" }, data), "上下文窗口格式不对，例如 200000、200k 或 1M");
 });
 
-test("保留已停用的绑定组时，让后端按新的供应商池验证回退模型", () => {
+test("保留已停用的绑定组时，让后端按新的共享供应商验证回退模型", () => {
   const data = payload();
   data.groups[0].disabled = true;
   const draft = { ...draftFromBinding(undefined), model: "group/daily", poolExclude: ["deepseek"] };
   assert.equal(modelRoutable(data, "deepseek-v4-pro", draft.poolExclude), false, "旧回退模型不在新池里");
   assert.equal(modelRoutable(data, "glm-5.3", draft.poolExclude), true, "新池仍有可用模型");
   assert.equal(validateDraft(draft, data, "group/daily"), null);
-  assert.equal(validateDraft(draft, data), "供应商池里没有这个模型", "新绑定不能选择停用组");
-  assert.equal(validateDraft(draft, data, "group/other"), "供应商池里没有这个模型", "更换成停用组不能绕过校验");
-  assert.equal(validateDraft({ ...draft, poolExclude: ["deepseek", "glm", "bare"] }, data, "group/daily"), "供应商池是空的，先到「供应商」里添加");
+  assert.equal(validateDraft(draft, data), "共享供应商里没有这个模型", "新绑定不能选择停用组");
+  assert.equal(validateDraft(draft, data, "group/other"), "共享供应商里没有这个模型", "更换成停用组不能绕过校验");
+  assert.equal(validateDraft({ ...draft, poolExclude: ["deepseek", "glm", "bare"] }, data, "group/daily"), "共享供应商是空的，先在「共享供应商」里添加供应商");
   assert.equal(validateDraft({ ...draft, contextWindow: "12" }, data, "group/daily"), "上下文窗口格式不对，例如 200000、200k 或 1M");
+});
+
+test("保留不可用的默认供应商时允许修改详情，新选择仍需验证", () => {
+  const data = payload();
+  const selection = { providerId: "deepseek", upstreamModel: "deepseek-v4-pro", providerSource: "" };
+  const draft = { ...draftFromBinding(undefined), model: "deepseek/deepseek-v4-pro" };
+  data.pool[0].enabled = false;
+  assert.equal(validateDraft(draft, data, draft.model, selection), null);
+  assert.equal(validateDraft(draft, data), "共享供应商里没有这个模型");
+  assert.equal(validateDraft({ ...draft, model: "missing/model" }, data, draft.model, selection), "共享供应商里没有这个模型");
+  assert.equal(validateDraft({ ...draft, poolExclude: ["glm", "bare"] }, data, draft.model, selection), "共享供应商是空的，先在「共享供应商」里添加供应商");
+  data.pool[0].enabled = true;
+  assert.equal(validateDraft({ ...draft, poolExclude: ["deepseek"] }, data, draft.model, selection), null);
 });
 
 test("模型选择器：每个供应商一组，路由组作为 group/ 模型在后；未知输入给出 <供应商>/<模型>", () => {
@@ -139,13 +181,81 @@ test("模型选择器：每个供应商一组，路由组作为 group/ 模型在
   assert.deepEqual(all[0].items.map((item) => item.model), ["deepseek-v4-pro", "deepseek-v4-flash"]);
   assert.deepEqual(all[2].items[0], { model: "group/daily", label: "Daily", sub: "group/Daily", avatar: "DA" });
   assert.deepEqual(pickerSections(payload(), "flash", initials)[0].items.map((item) => item.model), ["deepseek-v4-flash"]);
-  const custom = pickerSections(payload(), "kimi-k3", initials).at(-1);
-  assert.equal(custom?.key, "custom");
-  assert.deepEqual(custom?.items.map((item) => item.model), ["deepseek/kimi-k3", "glm/kimi-k3", "bare/kimi-k3"]);
+  assert.deepEqual(pickerSections(payload(), "kimi-k3", initials), []);
   assert.equal(pickerSections(payload(), "deepseek-v4-pro", initials).some((section) => section.key === "custom"), false);
   // 编辑路由组时不能选它自己；挑选排除的供应商不出现。
   assert.equal(pickerSections(payload(), "", initials, [], "daily").some((section) => section.key === "group"), false);
   assert.deepEqual(pickerSections(payload(), "", initials, ["deepseek"]).map((section) => section.key), ["provider:glm", "group"]);
+});
+
+test("默认模型选择保留供应商身份，旧裸名与共享选择器保留原样", () => {
+  const data = payload();
+  const item = pickerSections(data, "", initials)[0].items[0];
+  assert.equal(item.model, "deepseek-v4-pro");
+  assert.equal(item.providerModel, "deepseek/deepseek-v4-pro");
+  const saved = bindingFromDraft({ ...draftFromBinding(undefined), model: item.providerModel! }, undefined);
+  data.pool[1].models.push("deepseek-v4-pro");
+  assert.equal(saved.model, "deepseek/deepseek-v4-pro");
+  assert.deepEqual(modelDisplay(data, saved.model), { title: "DeepSeek-V4-Pro", sub: "DeepSeek", group: false });
+  assert.equal(modelDisplay(data, "deepseek-v4-pro").auto, true);
+  assert.equal(draftFromBinding({ ...blankBinding(), model: "deepseek-v4-pro" }).model, "deepseek-v4-pro");
+});
+
+test("明确选择的供应商模型保存来源，冲突时不显示成其他供应商", () => {
+  const data = payload();
+  data.pool[0].source = "preset:deepseek";
+  const item = pickerSections(data, "", initials)[0].items[0];
+  assert.deepEqual(item.defaultModelSelection, {
+    providerId: "deepseek",
+    upstreamModel: "deepseek-v4-pro",
+    providerSource: "preset:deepseek",
+  });
+  const draft = { ...draftFromBinding(undefined), model: item.providerModel! };
+  const saved = bindingFromDraft(draft, undefined, item);
+  assert.deepEqual(saved.defaultModelSelection, item.defaultModelSelection);
+  data.pool[1].models.push(saved.model);
+  const view = modelDisplay(data, saved.model, [], saved.defaultModelSelection);
+  assert.equal(view.title, "DeepSeek-V4-Pro");
+  assert.equal(view.sub, "DeepSeek");
+  assert.equal(view.issue, "conflict");
+  assert.equal(modelDisplay(data, saved.model).sub, "GLM", "旧绑定继续按完整原生名称显示");
+  assert.equal(bindingFromDraft({ ...draftFromBinding(saved), model: "group/daily" }, saved).defaultModelSelection, null);
+  const removed = { ...saved.defaultModelSelection!, providerRemoved: true };
+  assert.equal(modelDisplay(data, saved.model, [], removed).issue, "unavailable", "同 ID 供应商重建后仍需重新选择");
+  assert.deepEqual(bindingFromDraft(draft, saved, item).defaultModelSelection, item.defaultModelSelection, "重新选择后恢复有效状态");
+});
+
+test("完整含斜杠的模型名优先于供应商前缀", () => {
+  const data = payload();
+  data.pool[1].models.push("deepseek/deepseek-v4-pro");
+  assert.equal(qualifiedProvider(data, "deepseek/deepseek-v4-pro"), null);
+  assert.equal(modelDisplay(data, "deepseek/deepseek-v4-pro").sub, "GLM");
+  assert.equal(qualifiedProvider(data, "DEEPSEEK/DEEPSEEK-V4-PRO"), null);
+  assert.equal(qualifiedProvider(data, "deepseek/deepseek-v4-pro", ["glm"])?.entry.id, "deepseek");
+  data.pool[1].enabled = false;
+  assert.equal(qualifiedProvider(data, "DEEPSEEK/deepseek-v4-pro")?.entry.id, "deepseek");
+  assert.equal(qualifiedProvider(data, "group/daily"), null);
+});
+
+test("已保存的限定模型带窗口后缀时，显示仍识别供应商可用状态", () => {
+  const data = payload();
+  data.pool[1].source = "preset:glm";
+  const selection = { providerId: "glm", upstreamModel: "vendor/new[1M]", providerSource: "preset:glm" };
+  data.pool[1].enabled = false;
+  assert.equal(modelDisplay(data, "glm/vendor/new[1M]", [], selection).issue, "unavailable");
+});
+
+test("供应商 ID 与模型组前缀同名时显示冲突，不把供应商选择当停用组", () => {
+  const data = payload();
+  data.groups[0].disabled = true;
+  data.pool.push({ ...data.pool[0], id: "GROUP", name: "Group provider", source: "extension:group" });
+  const selection = { providerId: "GROUP", upstreamModel: "daily", providerSource: "extension:group" };
+  assert.equal(disabledGroup(data, "GROUP/daily", selection), undefined);
+  assert.equal(disabledGroup(data, "GROUP/daily[1M]", selection), undefined);
+  assert.equal(disabledGroup(data, "GROUP/daily")?.id, "daily");
+  assert.equal(disabledGroup(data, "GROUP/daily", { ...selection, upstreamModel: "other" })?.id, "daily");
+  assert.equal(modelDisplay(data, "GROUP/daily", [], selection).issue, "conflict");
+  assert.equal(modelDisplay(data, "GROUP/daily[1M]", [], selection).issue, "conflict");
 });
 
 test("停用组退出选择器、释放隐藏成员，重新启用后恢复；同名上游仍可按供应商选择", () => {
@@ -293,6 +403,9 @@ test("成员状态：正在回答 > 熔断 / Key 全部冷却 > 10 分钟内哪�
   assert.deepEqual(memberStatus(data, "deepseek"), { state: "idle", text: "{0} 个 Key", args: [2] });
   data.health.keys = [{ relayId: "deepseek", keyId: "key-1", state: "cooling", remainingMs: 35_000, lastFailure: "rate_limited" }];
   assert.deepEqual(memberStatus(data, "deepseek"), { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [2, 1] });
+  data.health.keys = [{ relayId: "deepseek", keyId: "key-1", state: "disabled", remainingMs: null, lastFailure: "auth" }];
+  assert.deepEqual(memberStatus(data, "deepseek"), { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [2, 1] });
+  data.health.keys = [{ relayId: "deepseek", keyId: "key-1", state: "cooling", remainingMs: 35_000, lastFailure: "rate_limited" }];
   data.health.keys.push({ relayId: "deepseek", keyId: "key-2", state: "cooling", remainingMs: 20_000, lastFailure: "rate_limited" });
   assert.deepEqual(memberStatus(data, "deepseek"), { state: "cooling", text: "被限流 · {0} 后恢复", args: ["20s"] });
   data.health.providers = [{ relayId: "glm", breakerOpen: true, remainingMs: 60_000, consecutiveErrors: 3 }];
@@ -313,6 +426,38 @@ test("「模型」页矩阵：每个模型列出提供它的供应商，按池�
   assert.deepEqual(rows[0].providers.map((provider) => provider.id), ["glm", "bare"], "大小写不同算同一个模型；关掉的供应商不在里面");
   assert.deepEqual(rows[0].providers[1].excludedBy, ["claude"]);
   assert.deepEqual(rows[0].providers[0].excludedBy, []);
+});
+
+test("按模型批量添加（#2823）：多家都有的模型每家一份固定写法，已在组里的标出来，追加时不重复", () => {
+  const data = payload();
+  data.pool[2].models = ["glm-5.3", "bare-1"];
+  data.pool.push({ id: "off", name: "Off", baseUrl: "https://off.test/v1", protocol: "responses", official: false, models: ["glm-5.3"], keyCount: 1, enabled: false, source: "" });
+  // 组里已有：deepseek 的固定写法，以及当时只有一家时加的裸名 bare-1。
+  const members = [{ model: "deepseek/deepseek-v4-flash", weight: 3 }, { model: "bare-1", weight: 1 }];
+  const rows = batchMemberRows(data, members);
+  const row = (model: string) => rows.find((item) => item.model === model)!;
+  assert.deepEqual(
+    row("glm-5.3").candidates.map((candidate) => [candidate.providerId, candidate.member, candidate.added]),
+    [["glm", "glm/glm-5.3", false], ["bare", "bare/glm-5.3", false]],
+    "多家都有：写成 <供应商 id>/<模型>；关掉的供应商不列",
+  );
+  assert.deepEqual(
+    row("deepseek-v4-pro").candidates.map((candidate) => [candidate.member, candidate.added]),
+    [["deepseek-v4-pro", false]],
+    "只有一家：用裸名，与模型选择器一致",
+  );
+  assert.equal(row("deepseek-v4-flash").candidates[0].added, true, "固定写法指向这一家");
+  assert.equal(row("bare-1").candidates[0].added, true, "只有一家的裸名也算已在组里");
+
+  const next = appendGroupMembers(members, ["glm/glm-5.3", "BARE-1", "bare/glm-5.3", "glm/glm-5.3"]);
+  assert.deepEqual(next, [
+    { model: "deepseek/deepseek-v4-flash", weight: 3 },
+    { model: "bare-1", weight: 1 },
+    { model: "glm/glm-5.3", weight: 1 },
+    { model: "bare/glm-5.3", weight: 1 },
+  ]);
+  assert.equal(members.length, 2, "不改原数组");
+  assert.deepEqual(batchMemberRows(null, []), []);
 });
 
 test("上一个请求的路由说明：先列计划，再逐个尝试，最后谁回答", () => {
@@ -385,19 +530,91 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     proxy: "",
     stripImageGenerationTool: false,
     stripResponsesImageDetail: false,
+    stripResponsesOutputEncryptedContent: false,
+    imageCompress: false,
+    zstdRequestCompression: false,
     disableToolSearch: false,
+    multiAgent: "",
+    compactionModel: "",
+    customHeaders: [],
   });
   // #228：「移除托管生图工具」从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], stripImageGenerationTool: true }).stripImageGenerationTool, true);
   assert.equal(providerInput({ ...editing, stripImageGenerationTool: true }).stripImageGenerationTool, true);
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], stripResponsesImageDetail: true }).stripResponsesImageDetail, true);
   assert.equal(providerInput({ ...editing, stripResponsesImageDetail: true }).stripResponsesImageDetail, true);
+  // 严格 Responses 上游：额外 include 项的开关也能读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], stripResponsesOutputEncryptedContent: true }).stripResponsesOutputEncryptedContent, true);
+  assert.equal(providerInput({ ...editing, stripResponsesOutputEncryptedContent: true }).stripResponsesOutputEncryptedContent, true);
+  assert.equal(providerInput({ ...editing, stripResponsesOutputEncryptedContent: false }).stripResponsesOutputEncryptedContent, false);
+  // 大图压缩开关也能从池条目读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], imageCompress: true }).imageCompress, true);
+  assert.equal(providerInput({ ...editing, imageCompress: true }).imageCompress, true);
+  assert.equal(providerInput({ ...editing, imageCompress: false }).imageCompress, false);
+  // #3578：上游 Zstd 请求体压缩开关从池条目读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], zstdRequestCompression: true }).zstdRequestCompression, true);
+  assert.equal(providerInput({ ...editing, zstdRequestCompression: true }).zstdRequestCompression, true);
+  assert.equal(providerInput({ ...editing, zstdRequestCompression: false }).zstdRequestCompression, false);
+  // #3575：供应商专属压缩模型从池条目读回、去空白提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], compactionModel: " gpt-5-mini " }).compactionModel, "gpt-5-mini");
+  assert.equal(providerInput({ ...editing, compactionModel: " self " }).compactionModel, "self");
   // #2868：「不发送 tool_search」从池条目读回、原样提交。
   assert.equal(providerDraftFromEntry({ ...payload().pool[0], disableToolSearch: true }).disableToolSearch, true);
   assert.equal(providerInput({ ...editing, disableToolSearch: true }).disableToolSearch, true);
+  // #3486：Multi Agent 协议从池条目读回、原样提交。
+  assert.equal(providerDraftFromEntry({ ...payload().pool[0], multiAgent: "v1" }).multiAgent, "v1");
+  assert.equal(providerInput({ ...editing, multiAgent: "v1" }).multiAgent, "v1");
+  assert.equal(providerInput({ ...editing, multiAgent: "invalid" }).multiAgent, "");
   assert.equal(validateProviderDraft({ ...editing, proxy: "127.0.0.1:7890" }, true), "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）");
   assert.equal(validateProviderDraft({ ...editing, proxy: "socks5://127.0.0.1:1080" }, true), null);
   assert.deepEqual(providerInput({ ...editing, priceInput: "2", priceCached: "0.5", priceOutput: "abc" }).price, { currency: "CNY", input: 2, cachedInput: 0.5, output: 0 });
+});
+
+test("供应商表单：自定义请求头读回、敏感头不回显，没改就沿用（#3075）", () => {
+  const entry = {
+    ...payload().pool[0],
+    customHeaders: [
+      { key: "X-Tenant", value: "acme", masked: null },
+      { key: "X-Relay-Key", value: "", masked: "relay-…cdef" },
+    ],
+  };
+  const draft = providerDraftFromEntry(entry);
+  assert.deepEqual(draft.customHeaders, [
+    { key: "X-Tenant", value: "acme" },
+    { key: "X-Relay-Key", value: "", masked: "relay-…cdef", savedKey: "X-Relay-Key" },
+  ]);
+  // 没改：敏感头回传 keep，不带值。
+  assert.deepEqual(providerInput(draft).customHeaders, [
+    { key: "X-Tenant", value: "acme", keep: false },
+    { key: "X-Relay-Key", value: "", keep: true },
+  ]);
+  // 重新填了值：按新值保存。
+  const rows = draft.customHeaders!.map((row) => (row.masked ? { ...row, value: " new-secret " } : row));
+  assert.deepEqual(providerInput({ ...draft, customHeaders: rows }).customHeaders?.[1], { key: "X-Relay-Key", value: "new-secret", keep: false });
+  // 改了敏感头的名字又没填值：要求重填；传输头照直连模式的规则拒绝。
+  const renamed = draft.customHeaders!.map((row) => (row.masked ? { ...row, key: "X-Other-Key" } : row));
+  assert.match(validateProviderDraft({ ...draft, customHeaders: renamed }, true) ?? "", /X-Other-Key/);
+  assert.match(validateProviderDraft({ ...draft, customHeaders: [{ key: "Host", value: "evil" }] }, true) ?? "", /Host/);
+  assert.equal(validateProviderDraft(draft, true), null);
+  // 新添加时没碰请求头就不带这个字段（后端按空处理）。
+  assert.equal("customHeaders" in providerInput(providerDraftFromPreset(null)), false);
+});
+
+test("额度：后端标志优先，OpenCode Go / Command Code 首次查询前就显示；旧后端按账号类型（#3084）", () => {
+  const base = payload().pool[0];
+  assert.equal(quotaSupported({ ...base, quotaApi: true }), true);
+  assert.equal(quotaSupported({ ...base, quotaApi: false, account: "" }), false);
+  // 旧版后端没有标志：只有订阅账号算。
+  assert.equal(quotaSupported({ ...base, account: "copilot" }), true);
+  assert.equal(quotaSupported({ ...base, account: "chatgpt-api" }), false);
+  assert.equal(quotaSupported({ ...base, account: "" }), false);
+  const pool = [
+    { ...base, id: "go", quotaApi: true },
+    { ...base, id: "off", quotaApi: true, enabled: false },
+    { ...base, id: "plain", quotaApi: false },
+  ];
+  assert.deepEqual(quotaEntries(pool).map((entry) => entry.id), ["go"]);
+  assert.deepEqual(quotaEntries(undefined), []);
 });
 
 test("网关页接入导航，命令已注册", () => {
@@ -425,6 +642,10 @@ test("网关页接入导航，命令已注册", () => {
     "reorder_gateway_providers",
     "import_gateway_providers",
     "save_gateway_group",
+    "save_gateway_group_settings",
+    "save_gateway_auto_group_settings",
+    "reorder_gateway_group_members",
+    "reorder_gateway_auto_group_members",
     "set_gateway_group_enabled",
     "set_gateway_auto_group_enabled",
     "delete_gateway_group",
@@ -442,6 +663,7 @@ test("用量格式：token 缩写、货币、命中率、横轴标签", async ()
   assert.equal(formatTokens(23_000_000), "23M");
   assert.equal(formatMoney(86.4, "CNY"), "¥86.40");
   assert.equal(formatMoney(23.75, "usd"), "$23.75");
+  assert.equal(formatMoney(97_227_740.18, "USD"), "$97,227,740.18");
   assert.equal(cacheHitRate({ calls: 1, errors: 0, inputTokens: 100, outputTokens: 0, cachedTokens: 88, reasoningTokens: 0 }), 0.88);
   assert.equal(cacheHitRate({ calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0 }), null);
   assert.deepEqual(axisLabelIndexes(30, 7), [0, 5, 10, 15, 19, 24, 29]);
@@ -462,6 +684,10 @@ test("会话：合并排序、按 Agent 与关键词过滤；路径与相对时�
   assert.deepEqual(filterSessions(sessions, "all", "app").map((session) => session.id), ["g1", "c1"]);
   assert.equal(shortPath("/Users/me/code/app"), "~/code/app");
   assert.equal(shortPath("/Users/me/a/b/c/d/e"), "…/d/e");
+  // #3030：Windows 的 `\\?\` 长路径前缀不显示，反斜杠路径也能缩短。
+  assert.equal(shortPath("\\\\?\\D:\\work\\app"), "D:\\work\\app");
+  assert.equal(shortPath("\\\\?\\C:\\Users\\me\\a\\b\\c\\d"), "…\\c\\d");
+  assert.equal(shortPath("\\\\?\\UNC\\server\\share\\app"), "\\\\server\\share\\app");
   const now = 1_000_000_000;
   assert.deepEqual(relativeTime(now - 5_000, now), { text: "刚刚", args: [] });
   assert.deepEqual(relativeTime(now - 5 * 60_000, now), { text: "{0} 分钟前", args: [5] });
@@ -476,8 +702,11 @@ test("全应用不用原生下拉框，统一用 AppSelect", () => {
     const source = readFileSync(new URL(file, dir), "utf8");
     assert.doesNotMatch(source, /<select[\s>]/, file);
   }
-  const shared = app.slice(app.indexOf("function SharedServiceSettings("), app.indexOf("function ProxySettingsScreen("));
-  assert.match(shared, /<AppSelect/);
+  // 设置页的下拉（界面主题）、「请求避震」的模式也用 AppSelect。
+  const settings = appDeclarationSource("GlobalSettingsScreen");
+  assert.match(settings, /<AppSelect/);
+  const retry = appDeclarationSource("RequestRetrySettings");
+  assert.match(retry, /<AppSelect/);
 });
 
 test("全应用不用系统原生的确认 / 提示 / 输入框，统一用 app-dialog", () => {
@@ -503,24 +732,23 @@ test("普通供应商的价格与代理在详情里编辑，官方账号可在�
   assert.match(extras, /placeholder="http:\/\/127\.0\.0\.1:7890"/);
 });
 
-test("赞助商单独一组放在「添加供应商」最前面，不再混在中转里", () => {
-  const presets = gatewayPresets(new Date(2026, 9, 26));
-  const sponsors = presets.filter((preset) => preset.section === "sponsor").map((preset) => preset.key);
-  assert.deepEqual(sponsors, ["jojocode-max", "runapi", "apikeyfun", "cccccc-api", "tokenmy"]);
-  // 到期日当天仍显示，第二天起从目录里去掉。
-  const keys = (date: Date) => gatewayPresets(date).map((preset) => preset.key);
-  assert.ok(keys(new Date(2026, 11, 7)).includes("runapi"));
-  assert.ok(!keys(new Date(2026, 11, 8)).includes("runapi"));
-  assert.ok(keys(new Date(2026, 10, 20)).includes("tokenmy"));
-  assert.ok(!keys(new Date(2026, 10, 21)).includes("tokenmy"));
-  assert.deepEqual(activeSponsorIds(new Date(2026, 10, 23)), ["jojocode-max", "runapi", "cccccc-api"]);
-  assert.deepEqual(activeSponsorIds(new Date(2026, 11, 2)), ["jojocode-max", "runapi"]);
-  for (const gone of ["pateway", "therouter", "shengsuanyun", "ccsub"]) assert.ok(!keys(new Date(2026, 9, 26)).includes(gone), gone);
+test("赞助商只来自远端推荐清单，单独一组放在「添加供应商」最前面", () => {
+  // 没拉到清单时没有赞助商，内置预设里也不再有赞助商。
+  assert.ok(!gatewayPresets().some((preset) => preset.section === "sponsor"));
+  for (const gone of ["jojocode-max", "runapi", "apikeyfun", "cccccc-api", "tokenmy", "vegaapi", "pateway", "therouter", "shengsuanyun", "ccsub"]) {
+    assert.ok(!gatewayPresets().some((preset) => preset.key === gone), gone);
+  }
+  const sponsor = (id: string, baseUrl: string): ProviderPreset => ({ id, name: id, category: "aggregator", baseUrl, protocol: "responses", model: "" });
+  // 与内置预设同 id 的赞助商只出现一次，放在赞助商组。
+  const presets = gatewayPresets([sponsor("vegaapi", "https://vegaapi.com/v1"), sponsor("openrouter", "https://openrouter.ai/api/v1")]);
+  assert.deepEqual(presets.filter((preset) => preset.section === "sponsor").map((preset) => preset.key), ["vegaapi", "openrouter"]);
   assert.equal(presets[0].section, "sponsor");
+  assert.equal(presets.filter((preset) => preset.key === "openrouter").length, 1);
   const relays = presets.filter((preset) => preset.section === "relay").map((preset) => preset.key);
-  assert.ok(relays.includes("openrouter") && relays.includes("siliconflow") && relays.includes("opencode-go"));
+  assert.ok(relays.includes("siliconflow") && relays.includes("opencode-go"));
   const catalog = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
   assert.ok(catalog.indexOf('key: "sponsor"') < catalog.indexOf('key: "subscription"'));
+  assert.match(catalog, /gatewayPresets\(sponsors\)/);
 });
 
 test("起名模型随绑定草稿往返，空值和旧版后端缺字段都当成不指定", () => {
@@ -531,6 +759,26 @@ test("起名模型随绑定草稿往返，空值和旧版后端缺字段都当�
   assert.equal(binding.titleModel, "kimi/kimi-k3");
   assert.equal(draftFromBinding(binding).titleModel, "kimi/kimi-k3");
   assert.equal(bindingFromDraft({ ...draft, titleModel: "  " }, binding).titleModel, "");
+});
+
+test("压缩模型（#3142）随绑定草稿往返，旧版后端缺字段当成跟随当前模型", () => {
+  const legacy = { ...blankBinding(), enabled: true, model: "gpt-5.5" };
+  assert.equal(draftFromBinding(legacy).compactionModel, "");
+  assert.equal(draftFromBinding(legacy).compactionReasoningEffort, "");
+  const draft = { ...draftFromBinding(legacy), compactionModel: " deepseek/deepseek-v4-flash ", compactionReasoningEffort: "low" };
+  const binding = bindingFromDraft(draft, legacy);
+  assert.equal(binding.compactionModel, "deepseek/deepseek-v4-flash");
+  assert.equal(binding.compactionReasoningEffort, "low");
+  assert.equal(draftFromBinding(binding).compactionModel, "deepseek/deepseek-v4-flash");
+  assert.equal(bindingFromDraft({ ...draft, compactionModel: "  " }, binding).compactionModel, "");
+});
+
+test("请求日志里的压缩模型说明（#3142）", () => {
+  assert.deepEqual(parseCompactionNote("compaction_model:deepseek/deepseek-v4-flash"), { kind: "model", model: "deepseek/deepseek-v4-flash" });
+  assert.deepEqual(parseCompactionNote("compaction_fallback:window:kimi/k3:mini"), { kind: "fallback", reason: "window", model: "kimi/k3:mini" });
+  assert.equal(parseCompactionNote("local_rate_limit_wait_ms:300"), null);
+  assert.deepEqual(compactionNote(["upstream_5xx", "compaction_fallback:failed:m"]), { kind: "fallback", reason: "failed", model: "m" });
+  assert.equal(compactionNote(undefined), null);
 });
 
 test("主动限速：留空不限，只认正整数", () => {
@@ -560,13 +808,13 @@ test("请求日志认出去掉别家签发的压缩上下文，并显示成说�
   assert.match(app, /t\("已去掉别家压缩上下文"\)/);
 });
 
-test("供应商池详情能编辑每个 Key 的限速", () => {
+test("共享供应商详情能编辑每个 Key 的限速", () => {
   const providers = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
   assert.match(providers, /"save_gateway_provider_limits", \{ id: entry\.id, rpm, concurrency \}/);
   assert.match(lib, /gateway_commands::save_gateway_provider_limits,/);
 });
 
-test("供应商池：编辑在标题栏、各处编辑是图标按钮；已保存的 Key 打码列出，按标识单独替换、删除（#2782）", () => {
+test("共享供应商：编辑在标题栏、各处编辑是图标按钮；已保存的 Key 打码列出，按标识单独替换、删除（#2782）", () => {
   const providers = readFileSync(new URL("./GatewayProviders.tsx", import.meta.url), "utf8");
   // 详情里不再有「编辑」文字按钮，底部也没有「编辑 >」；标题栏有铅笔按钮，悬停与无障碍名保留文案。
   assert.doesNotMatch(providers, /\{t\("编辑"\)\}/);
@@ -586,8 +834,9 @@ test("供应商池：编辑在标题栏、各处编辑是图标按钮；已保�
   const form = readFileSync(new URL("./ProviderFormDialog.tsx", import.meta.url), "utf8");
   assert.match(form, /savedKeys\.map\(\(key\) => <span className="pf-chip" key=\{key\.id\}><span className="pf-mono">\{key\.masked\}<\/span><\/span>\)/);
   // Key 池健康状态里的 Key 标识换成打码后的 Key；单 Key 时 Key 池记作 primary。
-  const saved = [{ id: "key-1", masked: "sk-alp…AAAA" }, { id: "key-2", masked: "sk-bra…BBBB" }];
-  assert.equal(keyLabel(saved, "key-2"), "sk-bra…BBBB");
+  const saved = [{ id: "key-1", masked: "sk-alp…AAAA" }, { id: "key-2", name: "146", masked: "sk-bra…BBBB" }];
+  assert.equal(keyLabel(saved, "key-2"), "146");
+  assert.equal(keyLabel([{ id: "key-2", masked: "sk-bra…BBBB" }], "key-2"), "sk-bra…BBBB");
   assert.equal(keyLabel(saved, "primary"), "primary");
   assert.equal(keyLabel([saved[0]], "primary"), "sk-alp…AAAA");
   assert.equal(keyLabel(undefined, "key-9"), "key-9");
@@ -613,6 +862,15 @@ test("添加供应商：只给内置和已接入的 Agent 勾选，装了没接�
   assert.deepEqual(glanceAgents(payload.agents).map((agent) => agent.agent), ["codex", "claude", "grok", "opencode"]);
   assert.deepEqual(defaultProviderAgents(payload), ["codex", "claude", "grok", "opencode"]);
   assert.deepEqual(skippedAgents(payload, ["codex"]), ["claude", "grok", "opencode"]);
+});
+
+test("编辑供应商：poolExcludeToggle 改某个 Agent 是否用它（#3030）", () => {
+  const binding = { poolExclude: ["p1", "p2"] };
+  assert.deepEqual(poolExcludeToggle(binding.poolExclude, "p1", false), ["p1", "p2"], "已排除的再关一次不变");
+  assert.deepEqual(poolExcludeToggle(binding.poolExclude, "p1", true), ["p2"], "重新用它就从排除列表去掉");
+  assert.deepEqual(poolExcludeToggle(binding.poolExclude, "p3", false), ["p1", "p2", "p3"], "没用就加进排除列表");
+  assert.deepEqual(poolExcludeToggle(undefined, "p1", false), ["p1"], "没有排除列表时按空处理");
+  assert.deepEqual(poolExcludeToggle(undefined, "p1", true), [], "没有排除列表时重新用它不新增");
 });
 
 test("Agent 自带的模型：单独一组、标出直连对象，按名字或厂商筛", () => {
@@ -653,4 +911,56 @@ test("自带模型开关：关掉后只留 Agent 现在用着的那一个，没�
   const onLuna = { ...agent, ownModels: { ...own, current: "GPT-6-LUNA" } };
   assert.deepEqual(visibleOwnModels(onLuna, payload(["codex"]))?.models.map((model) => model.id), ["gpt-6-luna"]);
   assert.equal(visibleOwnModels({ ...agent, ownModels: null }, payload([])), null);
+});
+
+test("ChatGPT 账号的生图模型显示成不带版本号的 GPT Image，其余照原名", () => {
+  // 后端自己选模型，gpt-image-2 只是占位，显示版本号会被当成只能用旧版
+  assert.equal(imageModelLabel("gpt-image-2", true), "GPT Image");
+  assert.equal(imageModelLabel("gpt-image-2", false), "gpt-image-2");
+  assert.equal(imageModelLabel("flux-kontext-pro", false), "flux-kontext-pro");
+});
+
+test("全局聚合记忆提取与整合模型（#3718）随绑定草稿往返，并在高级设置中固定供应商", () => {
+  const legacy = { ...blankBinding(), enabled: true, model: "gpt-6.1-sol" };
+  const initial = draftFromBinding(legacy) as Record<string, unknown>;
+  assert.equal(initial.memoryExtractModel, "");
+  assert.equal(initial.memoryConsolidationModel, "");
+  const draft = {
+    ...draftFromBinding(legacy),
+    memoryExtractModel: " workbuddy/deepseek-v4.1-flash ",
+    memoryConsolidationModel: " backup/deepseek-v4-pro ",
+  } as Parameters<typeof bindingFromDraft>[0];
+  const saved = bindingFromDraft(draft, legacy) as Record<string, unknown>;
+  assert.equal(saved.memoryExtractModel, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(saved.memoryConsolidationModel, "backup/deepseek-v4-pro");
+  const roundtripped = draftFromBinding(saved as unknown as typeof legacy) as Record<string, unknown>;
+  assert.equal(roundtripped.memoryExtractModel, "workbuddy/deepseek-v4.1-flash");
+  assert.equal(roundtripped.memoryConsolidationModel, "backup/deepseek-v4-pro");
+  const data = payload();
+  const [first, second] = pickerSections(data, "", initials).map((section) => section.items[0]);
+  const picked = bindingFromDraft({
+    ...draftFromBinding(legacy),
+    memoryExtractModel: first.providerModel!,
+    memoryExtractTarget: memoryTargetFromPicker(first),
+    memoryConsolidationModel: second.providerModel!,
+    memoryConsolidationTarget: memoryTargetFromPicker(second),
+  }, legacy);
+  const restored = draftFromBinding(JSON.parse(JSON.stringify(picked)));
+  assert.deepEqual(restored.memoryExtractTarget, { kind: "provider", ...first.defaultModelSelection });
+  assert.deepEqual(restored.memoryConsolidationTarget, { kind: "provider", ...second.defaultModelSelection });
+  const target = restored.memoryExtractTarget!;
+  const slug = restored.memoryExtractModel;
+  data.pool[1].models.push(slug);
+  assert.equal(strictTargetAvailable(data, slug, [], target), true);
+  assert.equal(strictTargetAvailable(data, slug, [data.pool[0].id], target), false);
+  assert.equal(strictTargetAvailable(data, slug, [data.pool[0].id], { kind: "auto" }), true);
+  assert.equal(strictTargetAvailable(data, slug, [], { ...first.defaultModelSelection!, kind: "provider", providerSource: "changed" }), false);
+  const removed = { ...first.defaultModelSelection!, kind: "provider" as const, providerRemoved: true };
+  assert.equal(strictTargetAvailable(data, slug, [], removed), false);
+  assert.deepEqual(memoryTargetFromPicker(first, removed), { ...target, reselect: true });
+  data.pool[0].models = [];
+  assert.equal(strictTargetAvailable(data, slug, [], target), false);
+  const agents = readFileSync(new URL("./GatewayAgents.tsx", import.meta.url), "utf8");
+  assert.match(agents, /title=\{t\("记忆提取模型"\)\}/);
+  assert.match(agents, /title=\{t\("记忆整合模型"\)\}/);
 });

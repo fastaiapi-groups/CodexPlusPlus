@@ -42,6 +42,8 @@ pub struct OfficialLogin {
 pub struct OfficialCredential {
     pub access_token: String,
     pub account_id: String,
+    /// 本次实际凭据的稳定身份；信息不完整时不允许跨 token 代际复用 WS。
+    pub(crate) account_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +88,11 @@ fn official_login_from_auth_value(value: &Value) -> Option<OfficialLogin> {
     let access_token = string_field(tokens, "access_token");
     let refresh_token = string_field(tokens, "refresh_token");
     if access_token.is_empty() && refresh_token.is_empty() {
+        return None;
+    }
+    // 「本地账号」（API Key 解锁 ChatGPT 入口）写进 auth.json 的是假登录，不是 ChatGPT 账号：
+    // 不能被当成官方登录保存、借给供应商，或让网关改走官方会话身份。
+    if crate::chatgpt_compat::is_local_login_tokens(tokens) {
         return None;
     }
     Some(OfficialLogin {
@@ -303,10 +310,11 @@ fn same_credential_generation(current: &str, expected: &str) -> bool {
     crate::native_auth::same_credential_generation(current, expected)
 }
 
-fn credential(login: OfficialLogin) -> OfficialCredential {
+fn credential(login: OfficialLogin, auth_contents: &str) -> OfficialCredential {
     OfficialCredential {
         access_token: login.access_token,
         account_id: login.account_id,
+        account_scope: crate::native_auth::account_scope(auth_contents),
     }
 }
 
@@ -483,10 +491,14 @@ pub(crate) fn native_auth_selection_write_guard(
     Ok(NativeAuthWriteGuard { _publication: publication, _refresh: Some(refresh) })
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("官方凭据正在刷新，暂未切换原生登录，请稍后重试")]
+pub(crate) struct NativeAuthRefreshInProgress;
+
 fn try_native_auth_refresh_guard(
 ) -> anyhow::Result<tokio::sync::MutexGuard<'static, ()>> {
     refresh_lock().try_lock()
-        .map_err(|_| anyhow::anyhow!("官方凭据正在刷新，暂未切换原生登录，请稍后重试"))
+        .map_err(|_| NativeAuthRefreshInProgress.into())
 }
 
 fn refresh_failures() -> &'static Mutex<HashMap<String, u128>> {
@@ -585,19 +597,21 @@ async fn resolve_official_credential_mode(
     token_url_override: Option<&str>,
     quota_read: bool,
 ) -> anyhow::Result<OfficialCredential> {
+    // 一家里登录的其余账号按 `<供应商 id>~<账号 id>` 找凭据、写回，第一个账号照旧按供应商 id。
+    let credential_ref = profile.credential_ref();
     let settings = store.load()?;
     let native_explicit = crate::native_auth::is_default_home(codex_home)
         && settings.native_auth_selection.is_some();
     let native_selected = native_explicit
         && crate::native_auth::selection_account_ref(&settings)
             == Some(if profile.official_account_ref.trim().is_empty() {
-                profile.id.as_str()
+                credential_ref.as_str()
             } else {
                 profile.official_account_ref.trim()
             });
     let mut resolved = crate::native_auth::resolve_profile_credentials(profile)?;
     if gateway_owned(profile) && profile.official_account_ref.trim().is_empty()
-        && let Some(auth) = crate::native_auth::gateway_auth_optional(&profile.id)?
+        && let Some(auth) = crate::native_auth::gateway_auth_optional(&credential_ref)?
     {
         let mut canonical = resolved.clone();
         canonical.auth_contents = auth;
@@ -629,7 +643,7 @@ async fn resolve_official_credential_mode(
     let login =
         official_login_from_auth_contents(&expected_auth).context("官方登录凭据格式无效")?;
     if !native_selected && !force_refresh && !token_needs_refresh(&login.access_token) {
-        return Ok(credential(login));
+        return Ok(credential(login, &expected_auth));
     }
 
     // 串行刷新：并发请求只发一次刷新，其余等锁后直接用新凭据。
@@ -640,14 +654,14 @@ async fn resolve_official_credential_mode(
     let selected_now = native_explicit
         && crate::native_auth::selection_account_ref(&settings)
             == Some(if profile.official_account_ref.trim().is_empty() {
-                profile.id.as_str()
+                credential_ref.as_str()
             } else {
                 profile.official_account_ref.trim()
             });
     let mut latest = profile.clone();
     if (gateway_owned(profile) || !profile.official_account_ref.trim().is_empty())
         && let Some(auth) = crate::native_auth::gateway_auth_optional(
-        if profile.official_account_ref.trim().is_empty() { &profile.id } else { &profile.official_account_ref },
+        if profile.official_account_ref.trim().is_empty() { &credential_ref } else { &profile.official_account_ref },
     )? {
         latest.auth_contents = auth;
     }
@@ -668,8 +682,8 @@ async fn resolve_official_credential_mode(
     } else if owned_by_gateway {
         crate::gateway::store::GatewayStore::default()
             .load()?
-            .provider(&profile.id)
-            .map(|provider| provider.relay.auth_contents.clone())
+            .credential(&credential_ref)
+            .map(|latest| latest.auth_contents)
     } else {
         current_auth_contents(store, &profile.id)
     };
@@ -692,7 +706,7 @@ async fn resolve_official_credential_mode(
     if (!force_refresh || !same_credential_generation(&initial_auth, &expected_auth))
         && !token_needs_refresh(&login.access_token)
     {
-        return Ok(credential(login));
+        return Ok(credential(login, &expected_auth));
     }
     if login.refresh_token.trim().is_empty() {
         anyhow::bail!(
@@ -796,7 +810,7 @@ async fn resolve_official_credential_mode(
     } else if owned_by_gateway {
         let written = persist_gateway_login(
             &crate::gateway::store::GatewayStore::default(),
-            &profile.id,
+            &credential_ref,
             if native_selected {
                 &expected_auth
             } else {
@@ -823,6 +837,7 @@ async fn resolve_official_credential_mode(
     Ok(OfficialCredential {
         access_token: refreshed.access_token,
         account_id,
+        account_scope: crate::native_auth::account_scope(&updated_auth),
     })
 }
 
@@ -858,11 +873,15 @@ fn native_read_only_credential(
         || live.as_deref().is_some_and(|live| {
             crate::native_auth::same_credential_generation(live, &profile.auth_contents)
         });
-    if !is_native_owned_login(profile) && !(quota_read && native_session) {
+    let native_owned = is_native_owned_login(profile);
+    if !native_owned && !(quota_read && native_session) {
         return None;
     }
     Some((|| {
-        let auth = if native_selected || (!native_explicit && (lent_to_codex || !gateway_owned(profile))) {
+        let auth = if native_selected
+            || (quota_read && native_owned)
+            || (!native_explicit && (lent_to_codex || !gateway_owned(profile)))
+        {
             prefer_live_auth(&profile.auth_contents, live.as_deref())
         } else {
             profile.auth_contents.clone()
@@ -871,7 +890,7 @@ fn native_read_only_credential(
         if force_refresh || token_needs_refresh(&login.access_token) {
             anyhow::bail!("原生登录凭据需由 Codex 刷新或重新登录；额度查询不会轮换此凭据");
         }
-        Ok(credential(login))
+        Ok(credential(login, &auth))
     })())
 }
 
@@ -1043,19 +1062,15 @@ pub(crate) fn persist_gateway_login(
     updated_auth: &str,
 ) -> anyhow::Result<bool> {
     // 带锁读改写：界面命令同时改 gateway.json 时不会拿旧状态整体覆盖，也不会被它覆盖。
+    // `provider_id` 也可以是 `<供应商 id>~<账号 id>`（一家里登录的其余账号）。
     let (_, written) = store.update(|gateway| {
-        let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == provider_id)
-        else {
+        let Some(current) = gateway.credential(provider_id) else {
             return Ok(false);
         };
-        if !same_credential_generation(&provider.relay.auth_contents, expected_auth) {
+        if !same_credential_generation(&current.auth_contents, expected_auth) {
             return Ok(false);
         }
-        provider.relay.auth_contents = updated_auth.to_string();
-        Ok(true)
+        Ok(gateway.set_credential_auth(provider_id, updated_auth.to_string()))
     })?;
     Ok(written)
 }
@@ -1145,6 +1160,46 @@ mod tests {
         drop(legacy);
         assert!(finished_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn quota_for_native_subscription_reads_fresh_live_token_only_for_same_account() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        let store = SettingsStore::new(settings_path.clone());
+        store.save(&crate::settings::BackendSettings::default()).unwrap();
+        let auth = |subject, exp| json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "account_id": "test-workspace",
+                "access_token": fake_jwt(json!({"sub": subject, "exp": exp})),
+                "refresh_token": "test-refresh"
+            }
+        });
+        let mut stored = auth("subscriber", 1);
+        stored[GATEWAY_OWNED_MARKER] = json!(true);
+        stored[NATIVE_OWNED_MARKER] = json!(true);
+        let profile = official_profile(&stored.to_string());
+        let auth_path = temp.path().join("auth.json");
+        let settings_before = std::fs::read(&settings_path).unwrap();
+
+        for subject in ["other-subscriber", "subscriber"] {
+            let live = auth(subject, now_ms() / 1000 + 3600);
+            std::fs::write(&auth_path, live.to_string()).unwrap();
+            let result = resolve_official_credential_mode(
+                &profile, false, &store, temp.path(), None, true,
+            ).await;
+            if subject == "subscriber" {
+                assert_eq!(
+                    result.unwrap().access_token,
+                    live["tokens"]["access_token"].as_str().unwrap(),
+                );
+            } else {
+                assert!(result.unwrap_err().to_string().contains("不会轮换"));
+            }
+            assert_eq!(std::fs::read_to_string(&auth_path).unwrap(), live.to_string());
+            assert_eq!(std::fs::read(&settings_path).unwrap(), settings_before);
+        }
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-/** 供应商池的「测试」：后端结果的类型、耗时格式和按失败分类给出的排查提示。
+/** 共享供应商的「测试」：后端结果的类型、耗时格式和按失败分类给出的排查提示。
  *
  * 后端只回标识、名称和末 4 位来说明「这次用的是哪个 Key」，Key 原文不进界面。
  * 这里不直接翻译（便于 node 测试）：提示以「中文原文 + 参数」返回，界面用 `t` / `tf` 显示。 */
@@ -22,6 +22,7 @@ export type ProviderProbeResult = {
   totalMs: number;
   reply: string;
   replyTruncated: boolean;
+  cooldownSeconds?: number;
   error: string;
   keyId: string;
   keyName: string;
@@ -38,6 +39,7 @@ export function formatProbeMs(ms: number | null | undefined): string {
 export function probeWireLabel(wire: string): string {
   if (wire === "chat") return "Chat Completions";
   if (wire === "anthropic") return "Anthropic Messages";
+  if (wire === "gemini") return "Gemini";
   return "Responses";
 }
 
@@ -49,9 +51,14 @@ export function probeKeyHint(result: Pick<ProviderProbeResult, "keyName" | "keyT
     : hint("本次用的是末 4 位为 {0} 的 Key。", [result.keyTail]);
 }
 
-/** 失败时的排查提示，按后端给的分类；认证失败时附上这次用的 Key。成功返回空。 */
+/** 测试成功时也提示本次模型的冷却状态。失败时按后端分类给出排查提示。 */
 export function probeHints(result: ProviderProbeResult, account = false): ProbeHint[] {
-  if (result.ok) return [];
+  if (result.ok) {
+    const seconds = result.cooldownSeconds ?? 0;
+    return seconds > 0
+      ? [hint("上游测试成功。测试结束时，本地服务对本次凭据和模型仍有约 {0} 秒冷却时间，期间对话可能返回 429。", [String(seconds)])]
+      : [];
+  }
   switch (result.category) {
     case "subscription_policy":
       return [hint("订阅额度策略阻止了测试：请检查使用上限和官方额度是否已刷新。")];

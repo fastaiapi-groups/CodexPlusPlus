@@ -132,9 +132,58 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                     let _ = ready_tx.send(Err(error));
                     return;
                 }
+                let scripts_config = crate::user_scripts::default_user_scripts_config_dir().join("user_scripts.json");
+                let revision = || std::fs::read(&scripts_config).ok();
+                let mut scripts_revision = revision();
+                let mut models_revision = crate::gateway::store::discovered_models_revision();
                 let _ = ready_tx.send(Ok(()));
-                // 只有收到停止信号才结束；Codex 会话生命周期与本线程无关。
-                let _ = stop_rx.await;
+                // 启动时先记录拓展基线，不主动改写 Agent 配置；
+                // 仅在运行期拓展脚本或发现模型实际变化时再刷新已接入且未漂移的 Agent。
+                let mut providers = None;
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                tokio::pin!(stop_rx);
+                loop {
+                    tokio::select! {
+                        _ = &mut stop_rx => break,
+                        _ = interval.tick() => {
+                            let next_scripts = revision();
+                            let next_models = crate::gateway::store::discovered_models_revision();
+                            if next_scripts != scripts_revision || next_models != models_revision || providers.is_none() {
+                                let previous = providers.clone();
+                                let result = tokio::task::spawn_blocking(move || {
+                                    let current = crate::gateway::store::GatewaySettings::default()
+                                        .with_extension_providers().providers;
+                                    if let Some(prev) = previous.as_ref()
+                                        && prev != &current
+                                    {
+                                        let context = crate::gateway::apply::ApplyContext::default_paths(port);
+                                        crate::gateway::apply::refresh_enabled_coalesced(&context)?;
+                                    }
+                                    anyhow::Ok(current)
+                                }).await;
+                                match result {
+                                    Ok(Ok(current)) => {
+                                        providers = Some(current);
+                                        scripts_revision = next_scripts;
+                                        models_revision = next_models;
+                                    }
+                                    Ok(Err(error)) => {
+                                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                                            "gateway.extension_catalog_refresh_failed",
+                                            serde_json::json!({ "message": format!("{error:#}") }),
+                                        );
+                                    }
+                                    Err(error) => {
+                                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                                            "gateway.extension_catalog_refresh_failed",
+                                            serde_json::json!({ "message": error.to_string() }),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 hooks.shutdown_helper(port).await;
             });
         })

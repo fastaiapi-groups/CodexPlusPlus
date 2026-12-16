@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use codex_plus_core::app_paths::{
     build_codex_executable, codex_app_version, derive_packaged_app_user_model_id,
     find_bundled_codex_cli, find_latest_codex_app_dir, find_latest_codex_app_dir_from_roots,
-    find_linux_codex_app, find_macos_codex_app, normalize_codex_app_path,
+    find_macos_codex_app, normalize_codex_app_path,
     resolve_codex_app_dir_with_saved, user_data_candidates_from,
 };
 use codex_plus_core::launcher::{
@@ -399,6 +399,11 @@ fn app_paths_finds_macos_bundled_codex_cli() {
     std::fs::write(&cli, "").unwrap();
 
     assert_eq!(find_bundled_codex_cli(&app).as_deref(), Some(cli.as_path()));
+
+    let current_cli = app.join("Contents/Resources/codex-cli/bin/codex");
+    std::fs::create_dir_all(current_cli.parent().unwrap()).unwrap();
+    std::fs::write(&current_cli, "").unwrap();
+    assert_eq!(find_bundled_codex_cli(&app).as_deref(), Some(current_cli.as_path()));
 }
 
 #[test]
@@ -733,7 +738,7 @@ fn app_paths_linux_finds_codex_app_from_search_roots_avoiding_empty_opt() {
 
     let roots = vec![opt, usr_lib];
     assert_eq!(
-        find_linux_codex_app(&roots).as_deref(),
+        codex_plus_core::app_paths::find_linux_codex_app(&roots).as_deref(),
         Some(chatgpt_dir.as_path())
     );
 }
@@ -1116,13 +1121,6 @@ fn launcher_macos_open_command_appends_extra_codex_arguments_after_args() {
 #[test]
 fn ports_windows_falls_back_to_ephemeral_when_requested_is_busy() {
     let selected = select_platform_loopback_port_with(9229, true, |_| false, || 43001);
-
-    assert_eq!(selected, 43001);
-}
-
-#[test]
-fn ports_packaged_debug_falls_back_to_ephemeral_when_requested_is_busy() {
-    let selected = select_packaged_codex_debug_port_with(9229, |_| false, |_| false, || 43001);
 
     assert_eq!(selected, 43001);
 }
@@ -2180,6 +2178,7 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             protocol: RelayProtocol::ChatCompletions,
             relay_mode: codex_plus_core::settings::RelayMode::MixedApi,
             official_mix_api_key: false,
+            inactive_mixed_api: None,
             official_account_ref: String::new(),
             no_auth: false,
             hide_official_usage_alert: false,
@@ -2210,6 +2209,10 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
             strip_responses_image_detail: false,
+            strip_responses_output_encrypted_content: false,
+            image_compress: false,
+            zstd_request_compression: false,
+            compaction_model: String::new(),
             disable_tool_search: false,
             pure_api_image_generation: false,
             auto_review_model: String::new(),
@@ -2220,6 +2223,9 @@ async fn launch_starts_helper_when_chat_protocol_proxy_is_enabled() {
             anthropic_impersonate_claude_code: false,
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
+            accounts: Vec::new(),
+            account_id: String::new(),
+            ..RelayProfile::default()
         }],
         active_relay_id: "relay-chat".to_string(),
         ..BackendSettings::default()
