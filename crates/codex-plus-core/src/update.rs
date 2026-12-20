@@ -12,8 +12,9 @@ mod trust;
 pub mod macos;
 
 pub const DEFAULT_REPOSITORY: &str = "BigPizzaV3/CodexPlusPlus";
+/// 图灵主站的客户端检查更新接口（无新版返回 204）。
 pub const DEFAULT_LATEST_JSON_URL: &str =
-    "https://fastaiapi.cloud/fastaiapi/api/client-updates/v1/check";
+    "https://tumeiai.com/api/fastai/clients/updates?product_id=fastaiapi-codexplus&channel=stable";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
