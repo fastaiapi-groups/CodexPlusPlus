@@ -2537,7 +2537,7 @@ pub(crate) async fn handle_helper_connection_on(
                 passthrough,
                 crate::extension_gateway::EXTENSIONS_ALREADY_APPLIED.scope(
                     applied,
-                    crate::gateway::server::handle(
+                    Box::pin(crate::gateway::server::handle(
                         &mut stream,
                         method,
                         raw_path,
@@ -2545,7 +2545,7 @@ pub(crate) async fn handle_helper_connection_on(
                         &request.body,
                         request.read_ahead.clone(),
                         remote_addr_text,
-                    ),
+                    )),
                 ),
             )
             .await;
@@ -3106,6 +3106,7 @@ impl ProxyRequestLog {
             entry: crate::request_log::RequestLogEntry {
                 route: None,
                 purpose: request.and_then(crate::request_log::request_purpose),
+                locally_rejected: false,
                 context_summary: None,
                 id: crate::request_log::RequestLogEntry::new_id(started_at_ms),
                 timestamp_ms: started_at_ms,
@@ -3454,6 +3455,7 @@ async fn handle_protocol_proxy_connection_inner(
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
                     "400 Bad Request"
                 } else if local_limited.is_some() {
+                    request_log.entry.locally_rejected = true;
                     // 网关本地限速排队超时：按限流回给客户端，不当成上游故障。
                     "429 Too Many Requests"
                 } else {
@@ -5791,7 +5793,10 @@ pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity:
     !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
         && client_identity.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("originator")
-                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
+                && matches!(
+                    value.as_str(),
+                    "Codex Desktop" | "codex_work_desktop" | "codex_cli_rs" | "codex_exec"
+                )
         })
         && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
             settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
@@ -6052,6 +6057,30 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     Ok((failure, log.entry.usage.take(), detail, first_output_at_ms))
 }
 
+// 只约束已经交付明确终态之后的传输收尾，不影响模型思考或生成期间的空闲时限。
+const STREAM_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+// 无独立消息边界的 HTTP/1 流由 [DONE] 结束；分块、定长或 HTTP/2 还有独立的
+// 传输完成信号。短暂核验尾部，只决定是否登记回执，不追发失败或重试已交付的内容。
+fn needs_chat_body_end(response: &reqwest::Response) -> bool {
+    response.headers().contains_key(reqwest::header::TRANSFER_ENCODING)
+        || response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
+        || !matches!(response.version(), reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11)
+}
+
+async fn chat_body_end_verified<T: AsRef<[u8]>>(
+    chunks: &mut (impl futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin),
+) -> bool {
+    tokio::time::timeout(STREAM_TERMINAL_GRACE, async {
+        while let Some(chunk) = chunks.next().await {
+            if !chunk.is_ok_and(|bytes| bytes.as_ref().iter().all(u8::is_ascii_whitespace)) {
+                return false;
+            }
+        }
+        true
+    }).await.unwrap_or(false)
+}
+
 // 先登记已观察到的计量与失败；下游断开不能抹去上游的真实结果。
 async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     stream: &mut S,
@@ -6071,6 +6100,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
 )> {
     *final_response_usage = None;
     let idle_timeout = upstream_stream_idle_timeout();
+    let check_body_end = needs_chat_body_end(&response);
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
@@ -6097,7 +6127,25 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             }
             stream.send(&out).await?;
         }
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
+        // 预读前缀也可能已经包含完成帧。部分中转在 response.completed 后仍发心跳或不关流，
+        // 不应一直占住会话。短暂接收尾部的失败和 HTTP 结束信号，心跳不能重置这个截止点。
+        let mut terminal_deadline = None;
+        loop {
+            let read = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id);
+            let next = if transformer.has_completed() {
+                let deadline = *terminal_deadline.get_or_insert_with(|| tokio::time::Instant::now() + STREAM_TERMINAL_GRACE);
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok((None, None, first_output_at_ms));
+                }
+                let Ok(chunk) = tokio::time::timeout_at(deadline, read).await else {
+                    // 已传出完成事件，不追加失败、不重发。缺少传输结束证据，保留用量但不登记回执。
+                    return Ok((None, None, first_output_at_ms));
+                };
+                chunk
+            } else {
+                read.await
+            };
+            let Some(next) = next else { break };
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6135,7 +6183,10 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 }
             }
         }
-        let pending = transformer.flush_pending();
+        let pending = transformer.flush_eof();
+        if let Some(usage) = transformer.take_usage() {
+            request_log.entry.usage = Some(usage);
+        }
         let detail = transformer.take_failure_detail();
         let terminal = transformer.final_response_usage();
         let failure = transformer.finish();
@@ -6298,6 +6349,13 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         first_output_at_ms,
                     ));
                 }
+                if converter.saw_done() {
+                    if check_body_end && !chat_body_end_verified(&mut chunks).await {
+                        record_chat_converter_usage(thread_id, &converter);
+                        return Ok((None, None, first_output_at_ms));
+                    }
+                    break;
+                }
             }
             Err(reason) => {
                 let failed = converter.fail(
@@ -6313,6 +6371,18 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 ));
             }
         }
+    }
+    // 正常 EOF 可能紧跟在最后一个 data 行后，先接收真实终态、用量或错误。
+    let last = converter.flush_eof();
+    request_log.entry.usage = converter.request_usage();
+    if converter.has_failed() {
+        let reason = "上游返回了流式错误事件";
+        request_log.record_stream(Some(reason), None, None);
+        stream.send(&last).await?;
+        return Ok((Some(reason.to_string()), None, first_output_at_ms));
+    }
+    if !last.is_empty() {
+        stream.send(&last).await?;
     }
     // EOF 不是 Chat 协议的完成事件；已发出的文本和工具增量不能自动重放。
     if !converter.has_terminal_event() {
@@ -11478,7 +11548,50 @@ mod proxy_stream_tests {
             assert!(!output.contains("event: response.completed"));
             if wire == UpstreamWireApi::ChatCompletions {
                 assert!(output.contains("event: response.failed"));
+                assert!(output.contains("\"code\":\"stream_error\""));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unframed_terminal_requires_clean_http_eof() {
+        for (wire, body) in [
+            (UpstreamWireApi::ChatCompletions, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n"),
+            (UpstreamWireApi::Responses, "event: message\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\r\n"),
+        ] {
+            let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+                &[], body, false, wire, Duration::ZERO,
+            ).await;
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(output.matches("\"type\":\"response.completed\"").count(), 1);
+            if wire == UpstreamWireApi::Responses {
+                assert_eq!(output, format!("{body}\r\n"));
+                assert_eq!(usage.unwrap().input_tokens, 12);
+            }
+            let (failure, output) = forward_fixture(body, true, wire).await;
+            assert!(failure.is_some());
+            assert!(!output.contains("response.completed"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stop_preserves_unframed_usage_or_error_at_eof() {
+        let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}";
+        let (failure, output, _, logged) = forward_fixture_with_prefix_and_delay(
+            &[], &format!("{stop}{usage}"), false, UpstreamWireApi::ChatCompletions, Duration::ZERO,
+        ).await;
+        assert!(failure.is_none());
+        assert_eq!(logged.unwrap().input_tokens, 12);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"input_tokens\":12"));
+        for tail in ["data: {\"error\":{\"message\":\"failed\"}}", "data: {\"usage\":"] {
+            let (failure, output) = forward_fixture(
+                &format!("{stop}{tail}"), false, UpstreamWireApi::ChatCompletions,
+            ).await;
+            assert!(failure.is_some());
+            assert_eq!(output.matches("event: response.failed").count(), 1);
+            assert!(!output.contains("event: response.completed"));
         }
     }
 

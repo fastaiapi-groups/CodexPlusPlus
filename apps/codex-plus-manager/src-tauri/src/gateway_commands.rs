@@ -79,7 +79,7 @@ pub struct GatewayPoolEntry {
     /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
     pub strip_responses_output_encrypted_content: bool,
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
-    pub image_compress: bool,
+    pub image_compress: codex_plus_core::settings::ImageCompression,
     /// 上游 Zstd 请求体压缩（#3578）。
     pub zstd_request_compression: bool,
     /// 供应商专属压缩模型（#3575）。
@@ -163,6 +163,8 @@ pub struct AgentGroupsView {
     /// 单独配置过路由组；否则沿用共用的那份（第一次改时复制过来）。
     pub customized: bool,
     pub groups: Vec<GatewayGroup>,
+    /// 接收到的组 id → 源 Agent，专属组和旧版共用组没有此项。
+    pub shared_from: std::collections::BTreeMap<String, String>,
     /// 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因（「未接入该 Agent」「供应商已关闭」等）。
     /// 成员留在组里，只是不参与调用；供应商恢复后自动可用。
     pub unavailable: std::collections::BTreeMap<String, String>,
@@ -264,8 +266,8 @@ const GATEWAY_AGENTS: &[ToolId] = &[ToolId::Codex, ToolId::Claude, ToolId::Grok]
 
 const INSTALLED_GENERIC_AGENTS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 缓存通用 Agent 的本机安装探测结果，避免每轮 `load_gateway` 轮询反复扫描整条 PATH（#3623）。
-fn cached_installed_generic_agents() -> Vec<&'static str> {
+/// 接入页和工具管理共用一次安装探测，避免反复扫描整条 PATH（#3623）。
+pub(crate) fn cached_installed_generic_agents() -> Vec<&'static str> {
     static CACHE: std::sync::OnceLock<
         std::sync::Mutex<Option<(std::time::Instant, Vec<&'static str>)>>,
     > = std::sync::OnceLock::new();
@@ -281,6 +283,11 @@ fn cached_installed_generic_agents() -> Vec<&'static str> {
         .iter()
         .filter(|spec| codex_plus_core::gateway::agents::installed(spec, &env))
         .map(|spec| spec.id)
+        .chain(
+            ["codex", "claude", "grok", "cursor", "windsurf"]
+                .into_iter()
+                .filter(|id| env.has_binary(id)),
+        )
         .collect();
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((std::time::Instant::now(), ids.clone()));
@@ -440,13 +447,28 @@ fn agent_group_views(
     runtime: &GatewaySettings,
     visible_agents: &[ToolId],
 ) -> Vec<AgentGroupsView> {
-    let mut views: Vec<AgentGroupsView> = visible_agents
+    // 即便通用客户端暂时卸载，也要能在路由页找到源组、取消对它的共享。
+    let mut agents = visible_agents.to_vec();
+    for (owner, groups) in &gateway.agent_groups {
+        for group in groups.iter().filter(|group| !group.shared_with.is_empty()) {
+            for id in std::iter::once(owner).chain(&group.shared_with) {
+                if let Ok(agent) = parse_agent(id) && !agents.contains(&agent) {
+                    agents.push(agent);
+                }
+            }
+        }
+    }
+    let mut views: Vec<AgentGroupsView> = agents
         .iter()
         .filter(|agent| codex_plus_core::gateway::store::group_owner(agent.as_str()) == agent.as_str())
         .map(|agent| {
             let scoped = runtime.for_agent(agent);
             let binding = scoped.binding(agent).cloned().unwrap_or_default();
-            let groups = gateway.groups_for(agent.as_str()).to_vec();
+            let groups = gateway.groups_for(agent.as_str()).into_owned();
+            let shared_from = gateway.incoming_groups(agent.as_str())
+                .filter(|(_, group)| groups.contains(group))
+                .map(|(source, group)| (group.id.clone(), source.to_string()))
+                .collect();
             let mut unavailable = std::collections::BTreeMap::new();
             for group in &groups {
                 let models = group
@@ -468,6 +490,7 @@ fn agent_group_views(
                 connected: gateway.binding(agent).is_some_and(|binding| binding.enabled),
                 customized: gateway.has_own_groups(agent.as_str()),
                 groups,
+                shared_from,
                 unavailable,
             }
         })
@@ -673,6 +696,51 @@ fn build_payload(settings: &BackendSettings, gateway: GatewaySettings) -> Gatewa
     }
 }
 
+fn saved_native_accounts(
+    gateway: &GatewaySettings,
+    live: &str,
+    selected_ref: Option<&str>,
+) -> (Vec<NativeAuthAccount>, Option<String>, Option<String>) {
+    let mut accounts: Vec<NativeAuthAccount> = Vec::new();
+    let mut scopes = HashMap::<String, (usize, u8)>::new();
+    let mut matching = HashMap::new();
+    for provider in &gateway.providers {
+        let relay = &provider.relay;
+        let extra = relay.accounts.iter().filter(|entry| !entry.id.is_empty() && !entry.id.contains('~'));
+        let entries = std::iter::once((relay.id.clone(), &relay.name, &relay.auth_contents)).chain(extra.filter_map(|entry| {
+            let id = format!("{}~{}", relay.id, entry.id);
+            // 若旧数据中存在同名供应商，拒绝产生歧义选项。
+            gateway.provider(&id).is_none().then_some((id, &entry.name, &entry.auth_contents))
+        }));
+        for (id, name, auth) in entries {
+            if codex_plus_core::official_login::official_login_from_auth_contents(auth).is_none() { continue; }
+            let priority = if selected_ref == Some(id.as_str()) { 3 }
+                else if provider.source != "native:external" { 2 } else { 1 };
+            if !live.trim().is_empty() && codex_plus_core::native_auth::same_account(live, auth) {
+                matching.insert(id.clone(), priority);
+            }
+            let item = NativeAuthAccount {
+                id, name: name.clone(), email: String::new(),
+                workspace_id: codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(auth),
+                source: provider.source.clone(),
+            };
+            // 同一账号保留当前选择，其次是正式账号、最新备份。实际登录标签也必须指向去重后的那一行。
+            if let Some(scope) = codex_plus_core::native_auth::account_scope(auth) {
+                if let Some((slot, old)) = scopes.get_mut(&scope) {
+                    if priority >= *old { accounts[*slot] = item; *old = priority; }
+                    continue;
+                }
+                scopes.insert(scope, (accounts.len(), priority));
+            }
+            accounts.push(item);
+        }
+    }
+    let current = accounts.iter().filter_map(|item| matching.get(&item.id).map(|priority| (*priority, item)))
+        .max_by_key(|(priority, _)| *priority).map(|(_, item)| (item.id.clone(), item.name.clone()));
+    let (id, name) = current.unzip();
+    (accounts, id, name)
+}
+
 fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     let settings = SettingsStore::default().load()?;
     let home = codex_plus_core::relay_config::default_codex_home_dir();
@@ -683,71 +751,16 @@ fn native_auth_state() -> anyhow::Result<NativeAuthState> {
     };
     let gateway = GatewayStore::default().load()?;
     let has_native_login = codex_plus_core::official_login::official_login_from_auth_contents(&live).is_some();
-    let mut accounts = Vec::new();
-    let mut actual_account_ref = None;
+    let (accounts, actual_account_ref, name) = saved_native_accounts(
+        &gateway, &live, codex_plus_core::native_auth::selection_account_ref(&settings),
+    );
     let live_local = serde_json::from_str::<serde_json::Value>(&live)
         .ok()
         .and_then(|auth| auth.get("tokens").cloned())
         .is_some_and(|tokens| codex_plus_core::chatgpt_compat::is_local_login_tokens(&tokens));
-    let mut actual_label = if has_native_login {
-        "ChatGPT".to_string()
-    } else if live_local {
-        "虚拟账号".to_string()
-    } else {
-        String::new()
-    };
-    let selected_ref = codex_plus_core::native_auth::selection_account_ref(&settings);
-    let mut scope_slot: std::collections::HashMap<String, (usize, u8)> =
-        std::collections::HashMap::new();
-    for provider in &gateway.providers {
-        if codex_plus_core::official_login::official_login_from_auth_contents(
-            &provider.relay.auth_contents,
-        )
-        .is_none()
-        {
-            continue;
-        }
-        let account_id = codex_plus_core::official_login::chatgpt_account_id_from_auth_contents(
-            &provider.relay.auth_contents,
-        );
-        let name = provider.relay.name.clone();
-        if !live.trim().is_empty()
-            && codex_plus_core::native_auth::same_account(&live, &provider.relay.auth_contents)
-            && (actual_account_ref.is_none() || selected_ref == Some(provider.relay.id.as_str()))
-        {
-            actual_account_ref = Some(provider.relay.id.clone());
-            actual_label = name.clone();
-        }
-        let item = NativeAuthAccount {
-            id: provider.relay.id.clone(),
-            name,
-            email: String::new(),
-            workspace_id: account_id,
-            source: provider.source.clone(),
-        };
-        // 同一个 ChatGPT 账号可能存在多个未选中的 native:external 历史备份（#3451）：
-        // 下拉列表按账号去重，优先保留当前选中项 > 共享池正式账号 > 最新备份。
-        let priority = if selected_ref == Some(provider.relay.id.as_str()) {
-            3
-        } else if provider.source != "native:external" {
-            2
-        } else {
-            1
-        };
-        if let Some(scope) =
-            codex_plus_core::native_auth::account_scope(&provider.relay.auth_contents)
-        {
-            if let Some((slot, prev_priority)) = scope_slot.get_mut(&scope) {
-                if priority >= *prev_priority {
-                    accounts[*slot] = item;
-                    *prev_priority = priority;
-                }
-                continue;
-            }
-            scope_slot.insert(scope, (accounts.len(), priority));
-        }
-        accounts.push(item);
-    }
+    let actual_label = name.unwrap_or_else(|| {
+        if has_native_login { "ChatGPT".into() } else if live_local { "虚拟账号".into() } else { String::new() }
+    });
     let mut drift = match settings.native_auth_selection.as_ref() {
         Some(codex_plus_core::settings::NativeAuthSelection::None) if has_native_login => {
             Some("当前 auth 仍有登录凭据".to_string())
@@ -883,11 +896,11 @@ pub fn set_codex_login_identity(
             "account" => {
                 let account_ref = account_ref.context("没有选 ChatGPT 账号")?;
                 let gateway = GatewayStore::default().load()?;
-                let provider = gateway
-                    .provider(&account_ref)
+                let credential = gateway
+                    .credential(&account_ref)
                     .context("所选 ChatGPT 账号不存在")?;
                 if codex_plus_core::official_login::official_login_from_auth_contents(
-                    &provider.relay.auth_contents,
+                    &credential.auth_contents,
                 )
                 .is_none()
                 {
@@ -952,6 +965,30 @@ pub fn set_codex_login_identity(
 #[cfg(test)]
 mod native_auth_restart_tests {
     use super::native_auth_restart_blocker;
+
+    #[test]
+    fn saved_native_accounts_include_secondary_logins_without_exposing_credentials() {
+        use codex_plus_core::gateway::store::{GatewayProvider, GatewaySettings};
+        use codex_plus_core::settings::{RelayProfile, RelayAccount};
+        let auth = |id: &str| serde_json::json!({"tokens":{
+            "account_id": id, "access_token":"fixture-secret", "refresh_token":"test-refresh",
+        }}).to_string();
+        let relay = RelayProfile {
+            id: "pool".into(), name: "First".into(), auth_contents: auth("first"),
+            accounts: vec![
+                RelayAccount { id:"second".into(), name:"Second".into(), auth_contents: auth("second") },
+                RelayAccount { id:"fake".into(), name:"Virtual".into(), auth_contents: auth("acc-local") },
+                RelayAccount { id:"bad".into(), name:"Broken".into(), auth_contents: "{}".into() },
+            ], ..Default::default()
+        };
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(relay, "login:chatgpt"));
+        let (accounts, selected, label) = super::saved_native_accounts(&gateway, &auth("second"), Some("pool~second"));
+        assert_eq!(accounts.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["pool", "pool~second"]);
+        assert_eq!(selected.as_deref(), Some("pool~second"));
+        assert_eq!(label.as_deref(), Some("Second"));
+        assert!(!serde_json::to_string(&accounts).unwrap().contains("fixture-secret"));
+    }
 
     #[test]
     fn unavailable_connection_never_promises_that_a_restart_will_apply_the_login() {
@@ -3306,6 +3343,32 @@ fn parse_version(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::parse_version;
+
+    #[test]
+    fn shared_group_view_reports_the_source_and_recipient_specific_exclusions() {
+        use codex_plus_core::gateway::store::GatewaySettings;
+        use codex_plus_core::tools::ToolId;
+        use serde_json::json;
+
+        let gateway: GatewaySettings = serde_json::from_value(json!({
+            "providers": [{ "relay": { "id": "a", "name": "A", "modelList": "m" } }],
+            "bindings": { "claude": { "poolExclude": ["a"] } },
+            "agentGroups": { "codex": [{
+                "id": "team", "name": "Team", "sharedWith": ["claude"],
+                "members": [{ "model": "a/m" }], "imageInputModel": "a/*"
+            }] }
+        })).unwrap();
+        let views = super::agent_group_views(&gateway, &gateway, &[ToolId::Claude, ToolId::Grok]);
+        let claude = views.iter().find(|view| view.agent == "claude").unwrap();
+        assert!(!claude.customized);
+        assert_eq!(claude.shared_from["team"], "codex");
+        assert_eq!(claude.unavailable["a/m"], "未接入该 Agent");
+        assert_eq!(claude.unavailable["a/*"], "未接入该 Agent");
+        assert!(views.iter().find(|view| view.agent == "grok").unwrap().groups.is_empty());
+        let source = views.iter().find(|view| view.agent == "codex").unwrap();
+        assert!(source.shared_from.is_empty());
+        assert!(source.unavailable.is_empty());
+    }
 
     #[test]
     fn default_model_view_uses_the_extension_routing_snapshot() {

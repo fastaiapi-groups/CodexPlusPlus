@@ -126,6 +126,11 @@ var codexPlusProviderEditing = (() => {
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/compat-toggle-options.ts
+  function imageCompressionForProtocol(mode, protocol) {
+    return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
     const translate = globalThis.__codexPlusTranslateText;
@@ -195,6 +200,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
     const reasons = [];
     if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
     if (profile.protocol !== "responses") reasons.push("协议转换");
     if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
     if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
@@ -204,7 +210,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
     if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
     if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
-    if (profile.imageCompress === true) reasons.push("大图压缩");
+    if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
     if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
     if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
     if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
@@ -347,7 +353,7 @@ var codexPlusProviderEditing = (() => {
     return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function imageCompressEnabled(profile) {
-    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function zstdRequestCompressionEnabled(profile) {
     return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
@@ -1755,7 +1761,7 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
-      imageCompress: profile.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
       zstdRequestCompression: profile.zstdRequestCompression === true,
       compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
@@ -1829,6 +1835,7 @@ ${key} = ${value}`]);
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
     groupOwner: () => groupOwner,
+    groupShareConflict: () => groupShareConflict,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
     groupsForAgent: () => groupsForAgent,
@@ -1848,6 +1855,7 @@ ${key} = ${value}`]);
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
@@ -1883,6 +1891,7 @@ ${key} = ${value}`]);
     relayFilterArgs: () => relayFilterArgs,
     relayFilterFromFocus: () => relayFilterFromFocus,
     rememberAgentNames: () => rememberAgentNames,
+    rememberGatewayAgentOrder: () => rememberGatewayAgentOrder,
     routeNarrative: () => routeNarrative,
     servingProviders: () => servingProviders,
     shortDate: () => shortDate,
@@ -2212,6 +2221,18 @@ ${key} = ${value}`]);
     const list = keys ?? [];
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
+  }
+  function groupShareConflict(views, owner, id, name, targets) {
+    for (const view of views) {
+      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      for (const group of view.groups) {
+        if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+          return { agent: view.name, group };
+        }
+      }
+    }
   }
   function canReorderGroupMembers({ mode, members }) {
     return (mode === "inOrder" || mode === "rotate") && members.length > 1;
@@ -2543,8 +2564,17 @@ ${count + 1}`;
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
   var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var agentDisplayOrder = /* @__PURE__ */ new Map();
+  function rememberGatewayAgentOrder(ids) {
+    agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+  }
+  function orderGatewayAgents(agents) {
+    if (!agentDisplayOrder.size) return agents;
+    const rank = (item) => ("enabled" in item ? item.enabled : item.connected) ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size : agentDisplayOrder.size + 1;
+    return [...agents].sort((a, b) => rank(a) - rank(b));
+  }
   function glanceAgents(agents) {
-    return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+    return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
   }
   function agentName(agent) {
     return GATEWAY_AGENT_NAMES[agent] ?? agent;
@@ -2927,7 +2957,7 @@ ${count + 1}`;
     return lines;
   }
   function connectedAgents(payload) {
-    return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+    return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
   }
   function modelDispatch(payload) {
     const connected = connectedAgents(payload);
@@ -3094,7 +3124,7 @@ ${count + 1}`;
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-      imageCompress: entry.imageCompress === true,
+      imageCompress: entry.imageCompress ?? false,
       zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
@@ -3117,7 +3147,7 @@ ${count + 1}`;
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-      imageCompress: draft.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
       zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",

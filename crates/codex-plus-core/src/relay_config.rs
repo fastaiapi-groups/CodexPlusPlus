@@ -1965,6 +1965,7 @@ pub fn backfill_relay_profile_from_home_with_common_and_policy(
         if recognized_managed_proxy_endpoint(profile, &live_config)
             || live_endpoint.as_deref().is_some_and(|endpoint| {
                 crate::protocol_proxy::is_managed_protocol_proxy_base_url(endpoint)
+                    || is_managed_codex_gateway_url(endpoint)
             })
         {
             anyhow::bail!(
@@ -2145,8 +2146,7 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
         || profile.enables_pure_api_image_generation()
         || profile.strips_responses_image_detail()
         || profile.strips_responses_output_encrypted_content()
-        || profile.compresses_large_images()
-        || profile.compresses_zstd_request_body()
+        || profile.compression_requires_proxy()
         || profile.relay_mode == RelayMode::Aggregate;
     let saved_endpoint_matches = provider_string_from_config(&profile.config_contents, "base_url")
         .is_some_and(|saved| {
@@ -2158,10 +2158,8 @@ fn recognized_managed_proxy_endpoint(profile: &RelayProfile, config: &str) -> bo
             normalize_relay_endpoint(&upstream)
                 == normalize_relay_endpoint(&relay_profile_base_url(profile))
         });
-    let saved_real_upstream = !profile.upstream_base_url.trim().is_empty()
-        && !is_loopback_responses_endpoint(&profile.upstream_base_url);
     (proxy_mode && (saved_endpoint_matches || legacy_upstream_matches))
-        || (saved_endpoint_matches && saved_real_upstream)
+        || (saved_endpoint_matches && saved_proxy_endpoint_has_real_upstream(profile, &live))
 }
 
 pub(crate) fn is_managed_relay_transport(profile: &RelayProfile, url: &str) -> bool {
@@ -2184,9 +2182,15 @@ fn managed_proxy_base_urls_for_profile(profile: &RelayProfile) -> Vec<String> {
 }
 
 fn saved_proxy_endpoint_has_real_upstream(profile: &RelayProfile, endpoint: &str) -> bool {
+    // base_url 不随设置序列化。它有值时必须与存档上游一致，不能仅凭旧的
+    // upstream_base_url 把用户新填的自建回环地址和 Key 改回旧站。
     is_loopback_responses_endpoint(endpoint)
         && valid_relay_endpoint(&profile.upstream_base_url)
         && !is_loopback_responses_endpoint(&profile.upstream_base_url)
+        && !is_managed_codex_gateway_url(&profile.upstream_base_url)
+        && (profile.base_url.trim().is_empty()
+            || normalize_relay_endpoint(&profile.base_url)
+                == normalize_relay_endpoint(&profile.upstream_base_url))
 }
 
 pub(crate) fn live_endpoint_matches_profile(profile: &RelayProfile, config: &str) -> bool {
@@ -3753,6 +3757,13 @@ fn windows_is_absolute(path: &str) -> bool {
         || path.starts_with(r"\\")
 }
 
+// 仅处理没有禁用、工具白名单、审批等额外策略的 Windows 托管启动项。
+fn is_managed_windows_mcp_transport(entry: &dyn toml_edit::TableLike) -> bool {
+    entry.get("command").and_then(Item::as_str)
+        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path))
+        && entry.iter().all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"))
+}
+
 /// Windows 桌面管道随启动变化。即使程序还在，也不能把快照里的管道写回去盖住插件。
 /// 只处理托管的启动参数，带禁用、工具限制或审批设置等额外字段的条目保留（#3742）。
 fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
@@ -3762,20 +3773,13 @@ fn discard_snapshot_cua_pipe(doc: &mut DocumentMut) {
     let Some(entry) = servers.get("cua_repl").and_then(Item::as_table_like) else {
         return;
     };
-    let managed = entry
-        .get("command")
-        .and_then(Item::as_str)
-        .is_some_and(|path| windows_is_absolute(path) && is_codex_managed_install_path(path));
     let has_pipe = entry
         .get("env")
         .and_then(Item::as_table_like)
         .and_then(|env| env.get("SKY_CUA_NATIVE_PIPE_DIRECTORY"))
         .and_then(Item::as_str)
         .is_some_and(|pipe| !pipe.trim().is_empty());
-    let transport_only = entry
-        .iter()
-        .all(|(key, _)| matches!(key, "command" | "args" | "cwd" | "env" | "env_vars"));
-    if managed && has_pipe && transport_only {
+    if has_pipe && is_managed_windows_mcp_transport(entry) {
         servers.remove("cua_repl");
     }
 }
@@ -3881,6 +3885,19 @@ fn codex_managed_mcp_entry_stale_reason(
         if !command.is_empty() && path_is_absolute(command) && !path_exists(command) {
             return Some("command_missing");
         }
+    }
+    // #3742：桌面升级后启动命令可能仍存在，但 env 中的 Node 或 worker 已换哈希目录。
+    // 仅判断确实不存在的本机托管可执行文件，不尝试打开、探测或复用桌面通信管道。
+    if is_managed_windows_mcp_transport(entry)
+        && let Some(env) = entry.get("env").and_then(Item::as_table_like)
+        && ["NODE_REPL_NODE_PATH", "CUA_REPL_NODE_REPL_PATH"].iter().any(|key| {
+            env.get(key).and_then(Item::as_str).is_some_and(|path| {
+                windows_is_absolute(path) && path_is_absolute(path)
+                    && is_codex_managed_install_path(path) && !path_exists(path)
+            })
+        })
+    {
+        return Some("runtime_env_path_missing");
     }
     let args = entry.get("args").and_then(Item::as_array)?;
     let missing_arg = args
@@ -5342,6 +5359,7 @@ fn apply_model_catalog_to_config_with_live_policy(
         (!lite_supported).then_some(false),
         official_deepseek_responses,
         provider_multi_agent,
+        profile.protocol == crate::settings::RelayProtocol::ChatCompletions,
     );
     let catalog_json = top_level.fold_compact_limit_into_catalog(&catalog_json, &entries)?;
     let catalog_json = apply_model_metadata_overrides(&catalog_json, &model_metadata)?;
@@ -7028,29 +7046,60 @@ pub fn relay_profile_test_model(profile: &RelayProfile) -> String {
         .unwrap_or_else(crate::settings::default_relay_test_model)
 }
 
+// 旧网关快照只有在直连地址和凭据都能确认时才可恢复。代理开关和自动补出的
+// api_keys 都不能作为凭据归属的证据，网关签发的本地令牌也不能发给上游。
+fn unverified_gateway_snapshot(profile: &RelayProfile, endpoint: &str) -> bool {
+    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        || profile.relay_mode == RelayMode::Aggregate
+        || (profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key)
+        || !is_managed_codex_gateway_url(endpoint)
+    {
+        return false;
+    }
+    let key = relay_profile_api_key(profile);
+    let trusted_key = profile.uses_no_auth()
+        || (!key.is_empty()
+            && !key.starts_with(crate::gateway::store::CLIENT_TOKEN_PREFIX)
+            && (profile.selected_api_key().is_some() || key == profile.api_key.trim()));
+    // 保存再加载后 base_url 和 api_key 会留空，只剩 upstreamBaseUrl 和 apiKeys。
+    let upstream = if profile.upstream_base_url.trim().is_empty() {
+        &profile.base_url
+    } else {
+        &profile.upstream_base_url
+    };
+    !trusted_key
+        || !valid_relay_endpoint(upstream)
+        || is_managed_relay_transport(profile, upstream)
+        || (!profile.base_url.trim().is_empty()
+            && normalize_relay_endpoint(upstream) != normalize_relay_endpoint(&profile.base_url))
+}
+
+pub(crate) fn validate_gateway_snapshot(profile: &RelayProfile) -> anyhow::Result<()> {
+    // 请求热路径不重复解析普通供应商快照；有 TOML 转义时仍按解析后的地址检查。
+    if !profile.config_contents.contains("/gw/codex/v1") && !profile.config_contents.contains('\\') {
+        return Ok(());
+    }
+    if provider_string_from_config(&profile.config_contents, "base_url")
+        .is_some_and(|endpoint| unverified_gateway_snapshot(profile, &endpoint))
+    {
+        anyhow::bail!("旧网关快照的上游地址或凭据归属不明，请重新保存直连供应商的 URL 与 API Key。");
+    }
+    Ok(())
+}
+
 pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
     if profile.relay_mode == crate::settings::RelayMode::Aggregate {
         return crate::protocol_proxy::local_responses_proxy_base_url(
             crate::protocol_proxy::protocol_proxy_port(),
         );
     }
-    let has_managed_proxy_config = provider_string_from_config(&profile.config_contents, "base_url")
-        .is_some_and(|base_url| {
-            crate::protocol_proxy::is_managed_protocol_proxy_base_url(&base_url)
-                || (profile.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-                    && is_managed_codex_gateway_url(&base_url)
-                    // 不能把旧网关快照内的本地令牌转给第三方。只恢复已保存且能
-                    // 确认当前使用的 Key 属于这个直连供应商的地址。
-                    && valid_relay_endpoint(&profile.base_url)
-                    && !is_managed_codex_gateway_url(&profile.base_url)
-                    && (profile.upstream_base_url.trim().is_empty()
-                        || normalize_relay_endpoint(&profile.upstream_base_url)
-                            == normalize_relay_endpoint(&profile.base_url))
-                    && (profile.selected_api_key().is_some()
-                        || (!profile.api_key.trim().is_empty()
-                            && relay_profile_api_key(profile) == profile.api_key.trim())))
-                || saved_proxy_endpoint_has_real_upstream(profile, &base_url)
-        });
+    let provider_base_url = provider_string_from_config(&profile.config_contents, "base_url")
+        .unwrap_or_default();
+    if unverified_gateway_snapshot(profile, &provider_base_url) {
+        return provider_base_url;
+    }
+    let has_managed_proxy_config = is_managed_relay_transport(profile, &provider_base_url)
+        || saved_proxy_endpoint_has_real_upstream(profile, &provider_base_url);
     if profile.has_model_routes()
         || profile.uses_no_auth()
         || profile.uses_independent_proxy()
@@ -7062,8 +7111,7 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
         || profile.enables_pure_api_image_generation()
         || profile.strips_responses_image_detail()
         || profile.strips_responses_output_encrypted_content()
-        || profile.compresses_large_images()
-        || profile.compresses_zstd_request_body()
+        || profile.compression_requires_proxy()
         || has_managed_proxy_config
     {
         if !profile.upstream_base_url.trim().is_empty() {
@@ -7088,9 +7136,6 @@ pub fn relay_profile_base_url(profile: &RelayProfile) -> String {
             return profile.base_url.trim().to_string();
         }
     }
-    let provider_base_url = provider_string_from_config(&profile.config_contents, "base_url")
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_default();
     if profile.requires_protocol_proxy_conversion()
         && provider_base_url
             == crate::protocol_proxy::local_responses_proxy_base_url(
@@ -7314,6 +7359,7 @@ fn complete_relay_profile_config_with_proxy_port(
     profile: &RelayProfile,
     proxy_port: u16,
 ) -> anyhow::Result<String> {
+    validate_gateway_snapshot(profile)?;
     let mut doc = parse_toml_document(&profile.config_contents)?;
     let session_provider_id = if profile.relay_mode == RelayMode::Aggregate {
         SettingsStore::default()
@@ -7457,8 +7503,7 @@ fn complete_relay_profile_config_with_proxy_port(
         || profile.enables_pure_api_image_generation()
         || profile.strips_responses_image_detail()
         || profile.strips_responses_output_encrypted_content()
-        || profile.compresses_large_images()
-        || profile.compresses_zstd_request_body()
+        || profile.compression_requires_proxy()
     {
         crate::protocol_proxy::local_responses_proxy_base_url(proxy_port)
     } else {
@@ -7485,6 +7530,8 @@ fn complete_relay_profile_config_with_proxy_port(
 }
 
 pub fn normalize_relay_profile_for_storage(profile: &mut RelayProfile) -> anyhow::Result<()> {
+    // 必须在把旧 auth / TOML 中的 Key 迁入 api_keys 之前校验。
+    validate_gateway_snapshot(profile)?;
     if profile.relay_mode == crate::settings::RelayMode::Official
         && !profile.official_mix_api_key
         && !profile.auth_contents.trim().is_empty()
@@ -7724,22 +7771,27 @@ fn auth_contents_looks_like_chatgpt_auth(contents: &str) -> bool {
             .unwrap_or(false)
 }
 
+fn active_transport_string(doc: &DocumentMut, provider_id: &str, key: &str) -> Option<String> {
+    // OpenAI 是会话身份，地址与凭据同取 custom。选定的表缺字段时不能借用
+    // 其它表（例如排在 custom 前面的旧网关或第三方供应商）的地址。
+    let transport = if provider_id == "openai" && provider_table_exists(doc, RELAY_PROVIDER) {
+        RELAY_PROVIDER
+    } else {
+        provider_id
+    };
+    doc.get("model_providers")?
+        .get(transport)?
+        .get(key)?
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string)
+}
+
 fn provider_string_from_config(config_contents: &str, key: &str) -> Option<String> {
     let doc = parse_toml_document(config_contents).ok()?;
-    let active = active_provider_id(&doc);
-    if let Some(provider_id) = active.as_deref() {
-        if let Some(value) = doc
-            .get("model_providers")
-            .and_then(Item::as_table)
-            .and_then(|providers| providers.get(provider_id))
-            .and_then(Item::as_table)
-            .and_then(|provider| provider.get(key))
-            .and_then(Item::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            return Some(value.to_string());
-        }
+    if let Some(provider_id) = active_provider_id(&doc) {
+        return active_transport_string(&doc, &provider_id, key);
     }
 
     for provider in provider_tables(&doc) {
@@ -7757,31 +7809,9 @@ fn provider_string_from_config(config_contents: &str, key: &str) -> Option<Strin
 
 fn experimental_bearer_token_from_config(config_contents: &str) -> anyhow::Result<Option<String>> {
     let doc = parse_toml_document(config_contents)?;
-    if let Some(provider_id) = active_provider_id(&doc) {
-        if let Some(token) = provider_token_from_table(&doc, &provider_id) {
-            return Ok(Some(token));
-        }
-        // OpenAI is the session identity, while Codex++ keeps relay
-        // credentials in the custom transport table.
-        if provider_id == "openai" {
-            if let Some(token) = provider_token_from_table(&doc, RELAY_PROVIDER) {
-                return Ok(Some(token));
-            }
-        }
-    }
-    Ok(None)
-}
-
-fn provider_token_from_table(doc: &DocumentMut, provider_id: &str) -> Option<String> {
-    doc.get("model_providers")
-        .and_then(Item::as_table)
-        .and_then(|providers| providers.get(provider_id))
-        .and_then(Item::as_table)
-        .and_then(|provider| provider.get("experimental_bearer_token"))
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(ToString::to_string)
+    Ok(active_provider_id(&doc).and_then(|provider_id| {
+        active_transport_string(&doc, &provider_id, "experimental_bearer_token")
+    }))
 }
 
 fn remove_experimental_bearer_token_from_config(config_contents: &str) -> anyhow::Result<String> {
@@ -9809,6 +9839,25 @@ args = ["--import", "file:///C:/Users/Aqiw/.codex/plugins/cache/openai-bundled/u
 "#;
         let out = run(text, &[NEW_NODE, NEW_CUA_REPL]);
         assert!(!out.contains("cua_repl"), "{out}");
+    }
+
+    #[test]
+    fn windows_managed_cua_rejects_a_missing_worker_without_losing_custom_policy() {
+        let old_worker = r"C:\Users\test\AppData\Local\OpenAI\Codex\runtimes\cua_node\aaaaaaaaaaaaaaaa\bin\node_repl.exe";
+        let config = |command: &str, extra: &str, worker: &str| format!(
+            "[mcp_servers.cua_repl]\ncommand = '{command}'\n{extra}[mcp_servers.cua_repl.env]\nCUA_REPL_NODE_REPL_PATH = '{worker}'\n"
+        );
+        let stale = config(NEW_NODE, "", old_worker);
+        assert!(!run(&stale, &[NEW_NODE]).contains("cua_repl"));
+        for safe in [
+            config("node", "", old_worker),
+            config(NEW_NODE, "enabled = false\n", old_worker),
+            config(NEW_NODE, "enabled_tools = ['js_reset']\n", old_worker),
+            config(NEW_NODE, "", r"C:\custom\node_repl.exe"),
+            config(NEW_NODE, "", NEW_NODE),
+        ] {
+            assert!(run(&safe, &[NEW_NODE]).contains("cua_repl"));
+        }
     }
 
     #[test]
