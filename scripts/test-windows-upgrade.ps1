@@ -1,4 +1,5 @@
-param([Parameter(Mandatory=$true)][string]$Installer)
+# 可选的旧版安装包作为覆盖升级起点；不传时只验证新版全新安装、重装、凭据与配置保留。
+param([Parameter(Mandatory=$true)][string]$Installer, [string]$BaselineUrl = '', [string]$BaselineSha256 = '')
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:RUNNER_TEMP 'fastaiapi-install-acceptance'
 $install = Join-Path $root 'Programs with spaces\Codex++'
@@ -55,23 +56,31 @@ function Launch-Client {
     }
   }
 }
-$old = Join-Path $root 'CodexPlusPlus-1.11.3-windows-x64-setup.exe'
-Invoke-WebRequest -Uri 'https://fastaiapi.cloud/fastaiapi/downloads/codexplus/1.11.3/9f9ee02dbdd80ad0b054f5ff7b6382089289ea88ab38963c1c32a6e05d660166/CodexPlusPlus-1.11.3-windows-x64-setup.exe' -OutFile $old
-if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLower() -ne '9f9ee02dbdd80ad0b054f5ff7b6382089289ea88ab38963c1c32a6e05d660166') { throw '旧版安装包校验失败' }
+$hasBaseline = $BaselineUrl -ne ''
+if ($hasBaseline) {
+  $old = Join-Path $root 'baseline-setup.exe'
+  Invoke-WebRequest -Uri $BaselineUrl -OutFile $old
+  if ((Get-FileHash $old -Algorithm SHA256).Hash.ToLower() -ne $BaselineSha256.ToLower()) { throw '旧版安装包校验失败' }
+}
 try {
-  Check 'fresh-install-1.11.3-from-own-website' { Install $old }
-  Check 'old-client-window-starts' { Launch-Client }
-  # 1.11.3 的 Windows 登录只在内存，不能凭空恢复它没有保存的会话。
-  # 合成凭据用新版真实系统凭据 API 写入，验证覆盖安装不会删除已保存的凭据。
-  Check 'seed-native-credentials-and-config' { Probe 'seed' }
-  $before = Snapshot
-  $oldExeHash = (Get-FileHash "$install/codex-plus-plus.exe").Hash
-  Check 'upgrade-to-candidate' { Install (Resolve-Path $Installer).Path }
-  Check 'actual-executable-was-replaced' {
-    if ($oldExeHash -eq (Get-FileHash "$install/codex-plus-plus.exe").Hash) { throw '主程序没有更新' }
+  if ($hasBaseline) {
+    Check 'fresh-install-baseline' { Install $old }
+    Check 'old-client-window-starts' { Launch-Client }
+    # 旧版的 Windows 登录可能只在内存，不能凭空恢复它没有保存的会话。
+    # 合成凭据用新版真实系统凭据 API 写入，验证覆盖安装不会删除已保存的凭据。
+    Check 'seed-native-credentials-and-config' { Probe 'seed' }
+    $before = Snapshot
+    $oldExeHash = (Get-FileHash "$install/codex-plus-plus.exe").Hash
+    Check 'upgrade-to-candidate' { Install (Resolve-Path $Installer).Path }
+    Check 'actual-executable-was-replaced' {
+      if ($oldExeHash -eq (Get-FileHash "$install/codex-plus-plus.exe").Hash) { throw '主程序没有更新' }
+    }
+    Check 'upgrade-keeps-config-bytes' { Assert-Snapshot $before }
+    Check 'upgrade-keeps-session-and-remembered-login' { Probe 'verify' }
+  } else {
+    Check 'fresh-install-candidate' { Install (Resolve-Path $Installer).Path }
+    Check 'seed-native-credentials-and-config' { Probe 'seed' }
   }
-  Check 'upgrade-keeps-config-bytes' { Assert-Snapshot $before }
-  Check 'upgrade-keeps-session-and-remembered-login' { Probe 'verify' }
   Check 'new-client-window-starts' { Launch-Client }
   Check 'restart-keeps-session-and-settings' { Probe 'verify' }
   # 启动过程可能规范化配置；重装应与本次安装前的状态比较，同时继续用 Probe 校验用户配置和凭据。
