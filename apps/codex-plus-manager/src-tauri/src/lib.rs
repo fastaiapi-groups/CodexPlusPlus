@@ -364,6 +364,15 @@ pub fn run() {
                     serde_json::json!({ "message": error.to_string() }),
                 );
             }
+            // 同样要先于自动启动 Codex：旧路线地址已停用，带着它启动会连不上。
+            if let Err(error) =
+                tauri::async_runtime::block_on(fastaiapi_commands::migrate_legacy_route())
+            {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "fastaiapi.legacy_route_migration_failed",
+                    serde_json::json!({ "message": error }),
+                );
+            }
             let url = if show_update {
                 "/index.html?showUpdate=1"
             } else {

@@ -462,7 +462,11 @@ pub(super) async fn recover(state: &Path, client: &Client, args: Recover) -> Res
         let origin = old["origin"].as_str().context("旧回执没有原始路线")?;
         let platform = [Platform::NewApi, Platform::SubApi]
             .into_iter()
-            .find(|platform| platform.origins().contains(&origin))
+            .find(|platform| {
+                platform
+                    .origins()
+                    .contains(&platform.current_origin(origin))
+            })
             .context("旧任务不属于受支持的托管路线")?;
         let model = old["model"]
             .as_str()

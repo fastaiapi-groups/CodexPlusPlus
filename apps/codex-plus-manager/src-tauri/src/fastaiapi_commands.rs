@@ -245,6 +245,19 @@ pub(crate) fn update_account_route(platform: Platform, origin: &str) -> Result<(
     Ok(())
 }
 
+/// 路线 1 换过地址：启动时把媒体连接和正在生效的 Codex 直连配置从旧地址移到当前路线。
+/// 走网关或没用过旧地址时，生效配置里没有旧地址，不改写。
+pub(crate) async fn migrate_legacy_route() -> Result<(), String> {
+    codex_plus_core::fastaiapi_media_env::migrate_legacy_origin()?;
+    let live = codex_plus_core::relay_config::default_codex_home_dir().join("config.toml");
+    let legacy = format!("{}/", codex_plus_core::fastaiapi::LEGACY_ORIGIN);
+    if std::fs::read_to_string(live).is_ok_and(|config| config.contains(&legacy)) {
+        let _change = ACCOUNT_CHANGE.lock().await;
+        update_account_route(Platform::NewApi, panels::origin(Platform::NewApi).await)?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn fastaiapi_qr(text: String) -> Result<String, String> {
     codex_plus_core::fastaiapi::qr_image(&text)
@@ -511,10 +524,10 @@ mod tests {
             "test-only".into(),
             "gpt-5.6-sol".into(),
             vec!["gpt-5.6-sol".into()],
-            "http://8.137.194.180:90",
+            "https://nb.tumeiai.com",
         )
         .unwrap();
-        assert_eq!(updated.base_url, "http://8.137.194.180:90/v1");
+        assert_eq!(updated.base_url, "https://nb.tumeiai.com/v1");
         assert_eq!(updated.name, "TuMeiAPI");
         assert_eq!(updated.api_keys[0].name, "TuMeiAPI");
         assert_eq!(updated.context_window, "200000");

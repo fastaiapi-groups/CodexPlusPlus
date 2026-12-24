@@ -37,6 +37,16 @@ class ManagedMediaTests(unittest.TestCase):
                     path,record,body=api.read_run(run,verify_body=True)
                     self.assertEqual(record["origin"],common.MANAGED_ORIGINS[0])
 
+    def test_retired_route_one_address_follows_the_new_address(self):
+        old = "http://8.137.194.180:90"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "connection.json"
+            path.write_text(json.dumps({"managed":True,"platform":"newapi","origin":old,"service":"com.fastaiapi.codexplusplus.newapi.media"}), encoding="utf-8")
+            with patch.object(common,"MANAGED_DESCRIPTOR",path), patch.dict(os.environ,{"FASTAIAPI_API_KEY":"sk-current","FASTAIAPI_BASE_URL":old},clear=True):
+                self.assertEqual(common.provider_origin("main"),"https://nb.tumeiai.com")
+                self.assertEqual(common.load_key("main"),"sk-current")
+                self.assertTrue(common.same_managed_backend(old))
+
     def test_image_url_is_downloaded_and_recoverable_without_paid_resubmission(self):
         with tempfile.TemporaryDirectory() as directory:
             run=Path(directory)/"run"

@@ -6,11 +6,12 @@ TuMeiAPI 路线：
 
 | 路线 | 服务来源 | 图片 API 文档 |
 |---|---|---|
-| 路线1 | `http://8.137.194.180:90` | [路线1文档](http://8.137.194.180:90/hub/home/help/image-api/) |
+| 路线1 | `https://nb.tumeiai.com` | [路线1文档](https://nb.tumeiai.com/hub/home/help/image-api/) |
 | 路线2 | `https://tumeiapi.com` | [路线2文档](https://tumeiapi.com/hub/home/help/image-api/) |
 | 路线3 | `https://newapi.fastaiapi.cloud` | [路线3文档](https://newapi.fastaiapi.cloud/hub/home/help/image-api/) |
+| 路线4 | `https://api.tumeiai.com` | [路线4文档](https://api.tumeiai.com/hub/home/help/image-api/) |
 
-文档和 API 使用当前线路的服务来源。文字生图、图片编辑和视频提交分别拼接 `/v1/images/generations`、`/v1/images/edits` 和 `/v1/videos`。FastAiAPI 使用自己的 [图片 API 文档](https://fastaiapi.cloud/hub/home/help/image-api/)。路线 1 使用未加密的 HTTP。
+文档和 API 使用当前线路的服务来源。文字生图、图片编辑和视频提交分别拼接 `/v1/images/generations`、`/v1/images/edits` 和 `/v1/videos`。FastAiAPI 使用自己的 [图片 API 文档](https://fastaiapi.cloud/hub/home/help/image-api/)。四条路线与漫剧客户端一致；路线 1 原来的 `http://8.137.194.180:90` 已停用，老用户的配置自动换到新地址。
 
 路线选择保存在应用状态目录。所有路线指向同一个 New API 后台，共用账号会话、Key、余额、分组和模型选择；切换仅改变请求来源，不退出登录、不重建页面状态。完整密码、会话和媒体 Key 使用系统凭据库保存；与 SubAPI 的会话、Key 和配置命名空间隔离。账户生成的 Codex 连接随路线更新，保留上下文等高级设置；其他供应商配置不受影响。
 

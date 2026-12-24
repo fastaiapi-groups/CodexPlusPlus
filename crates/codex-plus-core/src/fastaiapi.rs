@@ -7,11 +7,15 @@ use std::{
 };
 
 pub(crate) const DEFAULT_ROUTE: usize = 1;
-pub const ORIGINS: [&str; 3] = [
-    "http://8.137.194.180:90",
+/// 顺序与漫剧客户端一致；用户的选择按序号保存，只能在末尾追加，不要重排。
+pub const ORIGINS: [&str; 4] = [
+    "https://nb.tumeiai.com",
     "https://tumeiapi.com",
     "https://newapi.fastaiapi.cloud",
+    "https://api.tumeiai.com",
 ];
+/// 路线 1 换掉的旧地址：老配置、媒体连接和任务回执读到时按现在的路线 1 处理。
+pub const LEGACY_ORIGIN: &str = "http://8.137.194.180:90";
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Session {
     #[serde(default)]
@@ -1448,8 +1452,16 @@ mod tests {
     fn new_accounts_default_to_tumeiapi_but_keep_saved_routes() {
         let state = tempfile::tempdir().unwrap();
         assert_eq!(ORIGINS[saved_route(state.path())], "https://tumeiapi.com");
-        std::fs::write(state.path().join("newapi-route"), "0").unwrap();
-        assert_eq!(saved_route(state.path()), 0);
+        // 老用户存的序号继续有效：路线 1 换成新地址，路线 2、3 不变。
+        for (saved, origin) in [
+            ("0", "https://nb.tumeiai.com"),
+            ("1", "https://tumeiapi.com"),
+            ("2", "https://newapi.fastaiapi.cloud"),
+            ("3", "https://api.tumeiai.com"),
+        ] {
+            std::fs::write(state.path().join("newapi-route"), saved).unwrap();
+            assert_eq!(ORIGINS[saved_route(state.path())], origin);
+        }
     }
 
     #[test]

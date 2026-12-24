@@ -11,7 +11,7 @@ export function createAccountFixture() {
   let referenceNumber = 0;
   const configurations: Record<string,{key_id?:number;model?:string}> = {};
   const calls: {command:string;platform: string;action?: string}[]=[];
-  const routes=(platform:Panel)=>({platform,platforms:[{id:"newapi",name:"TuMeiAPI",origin:"https://tumeiapi.com"},{id:"subapi",name:"FastAiAPI",origin:"https://fastaiapi.cloud"}],selected:panels[platform].route,items:(platform==="newapi"?["http://8.137.194.180:90","https://tumeiapi.com","https://newapi.fastaiapi.cloud"]:["https://fastaiapi.cloud"]).map((origin,id)=>({id,name:`路线${id+1}`,origin}))});
+  const routes=(platform:Panel)=>({platform,platforms:[{id:"newapi",name:"TuMeiAPI",origin:"https://tumeiapi.com"},{id:"subapi",name:"FastAiAPI",origin:"https://fastaiapi.cloud"}],selected:panels[platform].route,items:(platform==="newapi"?["https://nb.tumeiai.com","https://tumeiapi.com","https://newapi.fastaiapi.cloud","https://api.tumeiai.com"]:["https://fastaiapi.cloud"]).map((origin,id)=>({id,name:`路线${id+1}`,origin}))});
   const invoke=async<T,>(command: string,args: any = {}): Promise<T>=>{
     const platform=(args.platform||selected) as Panel;
     if(!(platform in panels))throw new Error("平台无效");

@@ -66,6 +66,8 @@ pub(super) async fn load(
 ) -> Result<Connection> {
     let scope: Scope =
         read_json(&state.join(MARKER), 16 * 1024).context("请先在 Codex++ 中连接媒体工具")?;
+    fastaiapi_media_env::migrate_legacy_origin_at(&scope.descriptor)
+        .map_err(anyhow::Error::msg)?;
     let descriptor: Value = read_json(&scope.descriptor, 256 * 1024)
         .context("媒体连接尚未配置，请在 Codex++ 中检查连接")?;
     ensure!(
@@ -79,7 +81,8 @@ pub(super) async fn load(
         "媒体凭据引用无效"
     );
     let (platform, origin) = match pinned {
-        Some((platform, origin, _)) => (platform, origin.to_owned()),
+        // 路线换地址前提交的任务，回执里还是旧地址；同一后台，到新地址继续查询。
+        Some((platform, origin, _)) => (platform, platform.current_origin(origin).to_owned()),
         None => (
             current,
             descriptor["origin"].as_str().unwrap_or("").to_owned(),
@@ -137,7 +140,8 @@ pub(super) async fn load(
             candidates.into_iter().find_map(|(service, credential)| {
                 let bytes = fastaiapi_secret_store::load_in_account(&service, &account)?;
                 let secret: Value = serde_json::from_slice(&bytes).ok()?;
-                if require_origin && credential.is_none() && secret["origin"] != active_origin {
+                let saved = platform.current_origin(secret["origin"].as_str().unwrap_or(""));
+                if require_origin && credential.is_none() && saved != active_origin {
                     return None;
                 }
                 Some((secret, credential))
@@ -147,7 +151,7 @@ pub(super) async fn load(
     .await
     .context("系统凭据库未响应，请检查系统授权")??
     .context("媒体 Key 不可读，请在概览确认默认模型或检查系统授权")?;
-    let saved_origin = secret["origin"].as_str().unwrap_or("");
+    let saved_origin = platform.current_origin(secret["origin"].as_str().unwrap_or(""));
     ensure!(
         platform.origins().contains(&saved_origin),
         "媒体凭据与平台不匹配"
@@ -332,7 +336,7 @@ async fn download_inner(
         .join(location)
         .map_err(|_| anyhow::anyhow!("媒体下载地址无效"))?;
     for _ in 0..5 {
-        // 路线 1 是明确选择的内置 HTTP 地址。跨域下载和其他地址继续使用公网 HTTPS。
+        // FastAiAPI 的 IP 路线是明确选择的内置 HTTP 地址。跨域下载和其他地址继续使用公网 HTTPS。
         if base.scheme() != "http" || url.origin() != base.origin() {
             url = https_url(url.as_str())?;
         }

@@ -99,6 +99,43 @@ fn write_connection_at(path: &std::path::Path, value: &Value) -> Result<(), Stri
         .map_err(|_| "无法更新媒体连接，请检查目录权限或文件占用后重试。".into())
 }
 
+/// 路线 1 换过地址：把媒体连接里的旧地址和它名下的分组绑定改到新地址。
+fn migrate_descriptor(value: &mut Value) -> bool {
+    let platform = Platform::NewApi;
+    let legacy = crate::fastaiapi::LEGACY_ORIGIN;
+    let current = platform.current_origin(legacy);
+    let mut changed = false;
+    if value["service"] == platform.service("media") && value["origin"] == legacy {
+        value["origin"] = json!(current);
+        changed = true;
+    }
+    if let Some(origins) = value
+        .get_mut("group_models")
+        .and_then(|groups| groups.get_mut(platform.id()))
+        .and_then(Value::as_object_mut)
+        && let Some(binding) = origins.remove(legacy)
+    {
+        origins.entry(current).or_insert(binding);
+        changed = true;
+    }
+    changed
+}
+pub(crate) fn migrate_legacy_origin_at(path: &std::path::Path) -> Result<(), String> {
+    let Some(mut value) = std::fs::read(path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+    else {
+        return Ok(());
+    };
+    if migrate_descriptor(&mut value) {
+        write_connection_at(path, &value)?;
+    }
+    Ok(())
+}
+pub fn migrate_legacy_origin() -> Result<(), String> {
+    migrate_legacy_origin_at(&descriptor_path())
+}
+
 pub fn restore_group_route(platform: Platform, origin: &str) -> Result<(), String> {
     let path = descriptor_path();
     let Ok(raw) = std::fs::read(&path) else {
@@ -717,6 +754,7 @@ pub fn restore() -> Result<(), String> {
     if crate::fastaiapi_media::native_enabled() {
         return Ok(());
     }
+    migrate_legacy_origin()?;
     let descriptor: Value =
         serde_json::from_slice(&std::fs::read(descriptor_path()).map_err(|_| "尚未配置媒体连接")?)
             .map_err(|_| "媒体连接配置无效")?;
@@ -729,7 +767,7 @@ pub fn restore() -> Result<(), String> {
         return Err("媒体凭据来源无效".into());
     }
     let secret = load_for(platform).ok_or("系统凭据库不可用，请在应用中修复媒体连接")?;
-    if secret["origin"] != origin {
+    if platform.current_origin(secret["origin"].as_str().unwrap_or("")) != origin {
         return Err("媒体凭据与路线不匹配，请一键修复。".into());
     }
     let result = export(secret["api_key"].as_str().ok_or("媒体 Key 缺失")?, origin);
@@ -761,6 +799,29 @@ mod tests {
         } else {
             values.borrow_mut().remove(name);
         }
+    }
+    #[test]
+    fn retired_route_moves_media_connection_and_group_bindings() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("connection.json");
+        let (old, new) = ("http://8.137.194.180:90", "https://nb.tumeiai.com");
+        migrate_legacy_origin_at(&path).unwrap();
+        assert!(!path.exists());
+        let mut value = json!({"platform":"newapi","origin":old,"service":Platform::NewApi.service("media"),"account":"fixture"});
+        value["group_models"]["newapi"][old]["image"] = json!({"model":"gpt-image-2"});
+        value["group_models"]["newapi"]["https://tumeiapi.com"]["image"] = json!({"model":"keep"});
+        std::fs::write(&path, value.to_string()).unwrap();
+        migrate_legacy_origin_at(&path).unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        let saved: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(saved["origin"], new);
+        assert_eq!(saved["account"], "fixture");
+        let groups = &saved["group_models"]["newapi"];
+        assert!(groups.get(old).is_none());
+        assert_eq!(groups[new]["image"]["model"], "gpt-image-2");
+        assert_eq!(groups["https://tumeiapi.com"]["image"]["model"], "keep");
+        // 已迁移的连接不再改写。
+        assert!(!migrate_descriptor(&mut saved.clone()));
     }
     #[test]
     fn grouped_media_defaults_are_independent_by_kind_platform_and_route() {

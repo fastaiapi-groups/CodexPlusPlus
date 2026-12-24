@@ -1,5 +1,12 @@
 # 更新日志
 
+## 2.9.15 - 2026-12-25
+
+### 变更
+
+- TuMeiAPI 服务路线统一为 4 条，与漫剧客户端一致：路线1 `https://nb.tumeiai.com`、路线2 `https://tumeiapi.com`、路线3 `https://newapi.fastaiapi.cloud`、路线4 `https://api.tumeiai.com`。
+- 路线1 原来的 `http://8.137.194.180:90` 已停用，已保存的连接、媒体配置和未完成的视频任务自动换到新地址，不用重新登录。
+
 ## 2.9.14 - 2026-12-20
 
 ### 变更

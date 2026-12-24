@@ -25,14 +25,21 @@ PROVIDERS = {"main": (ORIGIN, "FASTAIAPI_API_KEY"), "grok": (ORIGIN, "FASTAIAPI_
 HTTP_USER_AGENT = "Mozilla/5.0"
 
 
-MANAGED_ORIGINS = ("http://8.137.194.180:90", "https://tumeiapi.com", "https://newapi.fastaiapi.cloud")
+MANAGED_ORIGINS = ("https://nb.tumeiai.com", "https://tumeiapi.com", "https://newapi.fastaiapi.cloud", "https://api.tumeiai.com")
+# 路线1 换掉的旧地址：旧连接、旧凭据和旧任务读到时按现在的路线1 处理。
+LEGACY_ORIGINS = {"http://8.137.194.180:90": MANAGED_ORIGINS[0]}
 MANAGED_BACKENDS = {"newapi": MANAGED_ORIGINS, "subapi": ("https://fastaiapi.cloud",)}
 MANAGED_DESCRIPTOR = Path(os.environ.get("FASTAIAPI_CONNECTION_FILE", str(Path(__file__).resolve().parents[1] / "connection.json")))
+
+def current_origin(origin):
+    return LEGACY_ORIGINS.get(origin, origin)
 
 def managed_connection():
     if not MANAGED_DESCRIPTOR.is_file():
         return None
     descriptor = read_json(MANAGED_DESCRIPTOR)
+    if "origin" in descriptor:
+        descriptor["origin"] = current_origin(descriptor["origin"])
     if descriptor.get("managed") is not True or descriptor.get("origin") not in MANAGED_BACKENDS.get(descriptor.get("platform", "newapi"), ()):
         raise MediaError("Codex++ 媒体路线无效，请在应用内一键修复。")
     expected_service = "com.fastaiapi.codexplusplus." + descriptor.get("platform", "newapi") + ".media"
@@ -42,7 +49,7 @@ def managed_connection():
 
 def same_managed_backend(origin):
     descriptor = managed_connection()
-    return bool(descriptor and origin in MANAGED_BACKENDS.get(descriptor.get("platform", "newapi"), ()))
+    return bool(descriptor and current_origin(origin) in MANAGED_BACKENDS.get(descriptor.get("platform", "newapi"), ()))
 
 def managed_environment(name):
     # 托管模式读取当前用户级环境，避免已运行应用继承的旧值在一键修复后继续遮蔽新 Key。
@@ -79,7 +86,7 @@ def managed_key(descriptor, provider):
     origin = descriptor["origin"]
     # 系统写入失败或中断时，只用当前连接的系统凭据，不能沿用进程继承的旧账号。
     if descriptor.get("environment_configured") is not False:
-        if (managed_environment("FASTAIAPI_BASE_URL") or origin).rstrip("/") != origin:
+        if current_origin((managed_environment("FASTAIAPI_BASE_URL") or origin).rstrip("/")) != origin:
             raise MediaError("系统环境变量与当前路线不匹配，请在 Codex++ 中一键修复并重启 Codex。")
         value = managed_environment(PROVIDERS[provider][1])
         if value:
@@ -105,7 +112,7 @@ def managed_key(descriptor, provider):
         secret = json.loads(raw)
     except (ValueError, UnicodeError):
         raise MediaError("媒体凭据内容无效，请在 Codex++ 中一键修复。") from None
-    if not isinstance(secret, dict) or secret.get("origin") != origin:
+    if not isinstance(secret, dict) or current_origin(secret.get("origin")) != origin:
         raise MediaError("媒体 Key 与路线不匹配，请一键修复。")
     return normalize_key(secret.get("api_key"))
 

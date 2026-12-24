@@ -61,6 +61,14 @@ impl Platform {
             Self::SubApi => &crate::fastaiapi_subapi::ORIGINS,
         }
     }
+    /// 路线换过地址时返回现在的地址，其他地址原样返回。
+    pub fn current_origin(self, origin: &str) -> &str {
+        if self == Self::NewApi && origin == crate::fastaiapi::LEGACY_ORIGIN {
+            self.origins()[0]
+        } else {
+            origin
+        }
+    }
     fn primary_origin(self) -> &'static str {
         match self {
             Self::NewApi => self.origins()[crate::fastaiapi::DEFAULT_ROUTE],
@@ -104,7 +112,19 @@ fn managed_profile_platform(profile: &RelayProfile) -> Option<Platform> {
     let origin = url.origin().ascii_serialization();
     Platform::BUILT_INS
         .into_iter()
-        .find(|platform| platform.origins().contains(&origin.as_str()))
+        .find(|platform| {
+            platform
+                .origins()
+                .contains(&platform.current_origin(&origin))
+        })
+}
+
+/// 把以旧路线地址开头的接口地址换成现在的；不需要换时返回 `None`。
+fn migrated_endpoint(platform: Platform, endpoint: &str) -> Option<String> {
+    let legacy = crate::fastaiapi::LEGACY_ORIGIN;
+    let path = endpoint.trim().strip_prefix(legacy)?;
+    (platform == Platform::NewApi && (path.is_empty() || path.starts_with('/')))
+        .then(|| format!("{}{path}", platform.current_origin(legacy)))
 }
 
 fn is_managed_key_suffix(suffix: &str) -> bool {
@@ -129,7 +149,7 @@ pub(crate) fn normalize_gateway_provider_brand(profile: &mut RelayProfile, sourc
     profile.id = gateway_id;
 }
 
-/// 只迁移旧的内置品牌标签，保留自定义名称、地址、Key 和供应商 ID。
+/// 只迁移旧的内置品牌标签和已停用的路线地址，保留自定义名称、其他地址、Key 和供应商 ID。
 pub(crate) fn normalize_managed_profile_brand(profile: &mut RelayProfile) {
     let Some(platform) = managed_profile_platform(profile) else {
         return;
@@ -143,6 +163,11 @@ pub(crate) fn normalize_managed_profile_brand(profile: &mut RelayProfile) {
             key.name = name.into();
         }
     }
+    for endpoint in [&mut profile.base_url, &mut profile.upstream_base_url] {
+        if let Some(current) = migrated_endpoint(platform, endpoint) {
+            *endpoint = current;
+        }
+    }
     let Ok(mut config) = profile.config_contents.parse::<toml_edit::DocumentMut>() else {
         return;
     };
@@ -151,18 +176,30 @@ pub(crate) fn normalize_managed_profile_brand(profile: &mut RelayProfile) {
         .and_then(toml_edit::Item::as_str)
         .unwrap_or("custom")
         .to_owned();
-    let Some(label) = config
+    let Some(entry) = config
         .get_mut("model_providers")
         .and_then(|providers| providers.get_mut(&provider))
-        .and_then(|entry| entry.get_mut("name"))
     else {
         return;
     };
-    if label
-        .as_str()
-        .is_some_and(|old| old != name && is_builtin_name(old))
+    let mut changed = false;
+    if let Some(label) = entry.get_mut("name")
+        && label
+            .as_str()
+            .is_some_and(|old| old != name && is_builtin_name(old))
     {
         *label = toml_edit::value(name);
+        changed = true;
+    }
+    if let Some(endpoint) = entry.get_mut("base_url")
+        && let Some(current) = endpoint
+            .as_str()
+            .and_then(|old| migrated_endpoint(platform, old))
+    {
+        *endpoint = toml_edit::value(current);
+        changed = true;
+    }
+    if changed {
         profile.config_contents = config.to_string();
     }
 }
@@ -379,6 +416,41 @@ mod tests {
     }
 
     #[test]
+    fn retired_route_address_is_replaced_only_in_account_profiles() {
+        let profile = |id: &str, endpoint: &str| RelayProfile {
+            id: id.into(),
+            name: "TuMeiAPI".into(),
+            base_url: endpoint.into(),
+            upstream_base_url: endpoint.into(),
+            relay_mode: RelayMode::PureApi,
+            config_contents: format!("model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"{endpoint}\"\n"),
+            ..Default::default()
+        };
+        let old = "http://8.137.194.180:90/v1";
+        for (id, endpoint, expected) in [
+            ("fastaiapi-newapi-7", old, "https://nb.tumeiai.com/v1"),
+            ("fastaiapi-7", old, "https://nb.tumeiai.com/v1"),
+            ("user-import", old, old),
+            (
+                "fastaiapi-newapi-7",
+                "http://8.137.194.180:900/v1",
+                "http://8.137.194.180:900/v1",
+            ),
+            (
+                "fastaiapi-subapi-7",
+                "http://8.137.194.180:88/v1",
+                "http://8.137.194.180:88/v1",
+            ),
+        ] {
+            let mut profile = profile(id, endpoint);
+            normalize_managed_profile_brand(&mut profile);
+            assert_eq!(profile.base_url, expected);
+            assert_eq!(profile.upstream_base_url, expected);
+            assert!(profile.config_contents.contains(&format!("\"{expected}\"")));
+        }
+    }
+
+    #[test]
     fn imported_gateway_brands_keep_gateway_identity_and_source() {
         let mut relay = RelayProfile {
             id: "fastaiapi-2".into(),
@@ -412,7 +484,16 @@ mod tests {
             Platform::NewApi.profile_id(1),
             crate::fastaiapi::profile_id(2, 1)
         );
-        assert_eq!(Platform::NewApi.origins().len(), 3);
+        // 与漫剧客户端的 4 条路线（地址和顺序）保持一致。
+        assert_eq!(
+            Platform::NewApi.origins(),
+            [
+                "https://nb.tumeiai.com",
+                "https://tumeiapi.com",
+                "https://newapi.fastaiapi.cloud",
+                "https://api.tumeiai.com"
+            ]
+        );
         assert_eq!(
             Platform::SubApi.origins(),
             ["https://fastaiapi.cloud", "http://8.137.194.180:88"]

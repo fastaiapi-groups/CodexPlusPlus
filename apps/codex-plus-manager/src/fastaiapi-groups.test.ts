@@ -103,7 +103,7 @@ test('only confirmation provisions a group Key and repeating it reuses the same 
 });
 
 test('media help and submission addresses follow the selected route', () => {
-  for (const origin of ['http://8.137.194.180:90', 'https://tumeiapi.com', 'https://newapi.fastaiapi.cloud', 'https://fastaiapi.cloud']) {
+  for (const origin of ['https://nb.tumeiai.com', 'https://tumeiapi.com', 'https://newapi.fastaiapi.cloud', 'https://api.tumeiai.com', 'https://fastaiapi.cloud']) {
     const urls = mediaRouteUrls(origin);
     assert.equal(urls.guide, origin + '/hub/home/help/image-api/');
     assert.equal(urls.generateImage, origin + '/v1/images/generations');
