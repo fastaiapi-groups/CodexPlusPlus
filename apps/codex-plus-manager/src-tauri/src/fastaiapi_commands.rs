@@ -347,6 +347,7 @@ async fn apply_text_model(
             .map_err(|_| format!("{}；无法恢复已保存的平台选择", result.message))?;
         return Err(result.message);
     }
+    super::fastaiapi_gateway_commands::ensure_default_login_identity();
     Ok(json!({"model":model,"message":format!("已配置 {}，可启动 Codex", platform.name())}))
 }
 

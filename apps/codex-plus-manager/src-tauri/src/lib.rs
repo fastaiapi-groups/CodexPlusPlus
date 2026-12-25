@@ -403,6 +403,9 @@ pub fn run() {
             }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
+            // 已接入 FastAiApi / TuMeiAPI 但尚未选过「Codex 登录身份」时，启动即自动切为
+            // 「纯 API + 解锁更多入口」，避免旧 auth.json 过期导致启动 ChatGPT.app 弹登录页。
+            fastaiapi_gateway_commands::ensure_default_login_identity();
             // Codex 钩子的分发条目里写的是程序绝对路径：程序换了位置（更新、换安装目录）后
             // 旧条目会指向不存在的路径，启动时按当前程序与拓展同步一次。没有拓展钩子时只读不写。
             tauri::async_runtime::spawn_blocking(|| {

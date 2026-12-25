@@ -415,12 +415,61 @@ fn connect(platform: Platform, preferred: &str) -> Result<(), String> {
     }
     apply::enable_binding(&ctx, &ToolId::Codex, binding).map_err(text)?;
     crate::gateway_commands::register_shared_tokens();
+    ensure_default_login_identity();
     // Codex 当前连接已改为网关：让主界面重读配置，不再显示「当前 Codex 使用官方账号」。
     crate::gateway_commands::notify_settings_changed();
     if crate::commands::sync_resident_helper().is_none() {
         return Err("已写入网关配置，但本地网关没能启动，请查看诊断日志".into());
     }
     Ok(())
+}
+
+/// 是否应为 FastAiApi / TuMeiAPI 接入自动套用默认登录身份（「纯 API + 解锁更多入口」）。
+///
+/// 仅当用户从未显式选过「Codex 登录身份」（`native_auth_selection == None`）且未开启解锁，
+/// 同时当前 Codex 正通过本平台网关或本平台单 Key 供应商连接时返回 true。
+/// 一旦自动设置完成（写入 `NativeAuthSelection::None`）或用户后续手动改选 ChatGPT 账号 / 关闭解锁，
+/// `native_auth_selection` 变为 `Some(...)`，不再覆写用户选择。
+fn should_apply_default_login_identity(
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+) -> bool {
+    if settings.native_auth_selection.is_some() || settings.chatgpt_compat_enabled {
+        return false;
+    }
+    let on_our_gateway = settings.active_relay_id == apply::CODEX_GATEWAY_RELAY_ID
+        && (!in_use_ids(gateway, Platform::NewApi).is_empty()
+            || !in_use_ids(gateway, Platform::SubApi).is_empty());
+    let on_our_direct = settings
+        .active_relay_id
+        .starts_with(&Platform::NewApi.profile_prefix())
+        || settings
+            .active_relay_id
+            .starts_with(&Platform::SubApi.profile_prefix());
+    on_our_gateway || on_our_direct
+}
+
+/// 首次接入或升级后，自动将 Codex 登录身份设为「纯 API + 解锁更多入口」：
+/// 备份并移除 live `auth.json` 中可能失效的旧 ChatGPT OAuth，切换为自定义供应商并启用内存虚拟登录，
+/// 让用户登录平台后无需任何额外设置即可直接启动 Codex 使用。
+/// 失败仅记录诊断日志，不阻断主连接流程。
+pub(crate) fn ensure_default_login_identity() {
+    let Ok(settings) = SettingsStore::default().load() else {
+        return;
+    };
+    let Ok(gateway) = GatewayStore::default().load() else {
+        return;
+    };
+    if !should_apply_default_login_identity(&settings, &gateway) {
+        return;
+    }
+    let result = crate::gateway_commands::set_codex_login_identity("local".to_string(), None);
+    if result.status != "ok" {
+        let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+            "fastaiapi.default_login_identity_skipped",
+            json!({ "message": result.message }),
+        );
+    }
 }
 
 /// `action`：`status` 查询、`enable` 同步分组 Key 并接入网关、`disable` 断开并恢复直连。
@@ -570,5 +619,84 @@ mod tests {
             scoped_excludes(&gateway, Platform::NewApi, &["tumei-auto".into(), "other".into()], true),
             ["fast-gpt", "other"]
         );
+    }
+
+    #[test]
+    fn default_login_identity_applies_only_to_unconfigured_fastaiapi_connections() {
+        use codex_plus_core::gateway::store::AgentBinding;
+        use codex_plus_core::settings::NativeAuthSelection;
+
+        let provider = |source: &str, id: &str| {
+            let relay = codex_plus_core::settings::RelayProfile {
+                id: id.into(),
+                ..Default::default()
+            };
+            json!({"source": source, "relay": relay})
+        };
+        let mut gateway: GatewaySettings = serde_json::from_value(json!({"providers": [
+            provider("fastaiapi:newapi:auto", "tumei-auto"),
+            provider("codex:other", "other"),
+        ]}))
+        .unwrap();
+        gateway.bindings.insert(
+            "codex".into(),
+            AgentBinding {
+                enabled: true,
+                pool_exclude: vec!["other".into()],
+                ..Default::default()
+            },
+        );
+
+        let gateway_settings = BackendSettings {
+            active_relay_id: apply::CODEX_GATEWAY_RELAY_ID.into(),
+            ..Default::default()
+        };
+        assert!(should_apply_default_login_identity(&gateway_settings, &gateway));
+
+        // 直连单 Key（TuMeiAPI / FastAiAPI）未配置登录身份时同样默认套用。
+        let direct_newapi = BackendSettings {
+            active_relay_id: Platform::NewApi.profile_id(12),
+            ..Default::default()
+        };
+        assert!(should_apply_default_login_identity(&direct_newapi, &GatewaySettings::default()));
+        let direct_subapi = BackendSettings {
+            active_relay_id: Platform::SubApi.profile_id(8),
+            ..Default::default()
+        };
+        assert!(should_apply_default_login_identity(&direct_subapi, &GatewaySettings::default()));
+
+        // 非本平台供应商（官方账号或第三方中转）不自动改写登录身份。
+        let official = BackendSettings {
+            active_relay_id: "official-account".into(),
+            ..Default::default()
+        };
+        assert!(!should_apply_default_login_identity(&official, &gateway));
+
+        // 网关里排除本平台、只用第三方供应商时，不自动改写。
+        let mut other_only_gateway = gateway.clone();
+        other_only_gateway.bindings.get_mut("codex").unwrap().pool_exclude =
+            vec!["tumei-auto".into()];
+        assert!(!should_apply_default_login_identity(&gateway_settings, &other_only_gateway));
+
+        // 用户已显式选择纯 API（关解锁）或真实 ChatGPT 账号，或解锁已开时，不再覆写。
+        let explicit_none = BackendSettings {
+            native_auth_selection: Some(NativeAuthSelection::None),
+            ..gateway_settings.clone()
+        };
+        assert!(!should_apply_default_login_identity(&explicit_none, &gateway));
+
+        let explicit_account = BackendSettings {
+            native_auth_selection: Some(NativeAuthSelection::Account {
+                account_ref: "acct-1".into(),
+            }),
+            ..gateway_settings.clone()
+        };
+        assert!(!should_apply_default_login_identity(&explicit_account, &gateway));
+
+        let already_unlocked = BackendSettings {
+            chatgpt_compat_enabled: true,
+            ..gateway_settings
+        };
+        assert!(!should_apply_default_login_identity(&already_unlocked, &gateway));
     }
 }
