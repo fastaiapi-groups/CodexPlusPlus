@@ -876,7 +876,10 @@ fn spawn_takeover(inputs: &TakeoverInputs, manual: bool) {
             } else {
                 actual_port
             },
-            helper_port: codex_plus_core::ports::select_platform_loopback_port(57321),
+            helper_port: codex_plus_core::ports::select_platform_loopback_port(
+                codex_plus_core::resident_helper::resident_helper_port()
+                    .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port),
+            ),
             sync_active_relay: true,
         };
         let debug_port = request.debug_port;

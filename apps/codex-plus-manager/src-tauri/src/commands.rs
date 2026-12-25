@@ -3903,16 +3903,16 @@ pub fn run_auto_takeover_launch(request: LaunchRequest, restarting: bool) -> Res
     if crate::app_is_exiting() {
         return Err("Codex++ 正在退出，未启动 Codex".to_string());
     }
+    // 自动接管也走常驻 helper：Codex 之后退出时本地代理仍可被外部客户端使用。
+    sync_resident_helper();
     let launch_options = codex_plus_launcher::LaunchOptions {
         app_dir: (!request.app_path.trim().is_empty())
             .then(|| PathBuf::from(request.app_path.trim())),
         debug_port: request.debug_port,
-        helper_port: request.helper_port,
+        helper_port: resolve_launch_helper_port(Some(request.helper_port)),
         status_store: StatusStore::default(),
         ..Default::default()
     };
-    // 自动接管也走常驻 helper：Codex 之后退出时本地代理仍可被外部客户端使用。
-    sync_resident_helper();
     if restarting {
         return codex_plus_launcher::start(launch_options).map_err(|error| error.to_string());
     }
@@ -4804,6 +4804,7 @@ fn normalize_launch_request(mut request: LaunchRequest) -> LaunchRequest {
         );
         request.app_path = String::new();
     }
+    request.helper_port = resolve_launch_helper_port(Some(request.helper_port));
     request
 }
 
@@ -4976,7 +4977,7 @@ fn start_embedded_launcher_with(
         app_dir: (!request.app_path.trim().is_empty())
             .then(|| PathBuf::from(request.app_path.trim())),
         debug_port: request.debug_port,
-        helper_port: request.helper_port,
+        helper_port: resolve_launch_helper_port(Some(request.helper_port)),
         status_store: StatusStore::default(),
         replace_blocking_main_instance,
         ..Default::default()
@@ -5006,10 +5007,9 @@ pub fn resume_existing_codex_background(app: tauri::AppHandle, start_if_missing:
                 .as_ref()
                 .and_then(|status| status.debug_port)
                 .unwrap_or_else(default_debug_port),
-            helper_port: latest
-                .as_ref()
-                .and_then(|status| status.helper_port)
-                .unwrap_or_else(default_helper_port),
+            helper_port: resolve_launch_helper_port(
+                latest.as_ref().and_then(|status| status.helper_port),
+            ),
             status_store: StatusStore::default(),
             ..Default::default()
         };
@@ -14107,7 +14107,26 @@ fn default_debug_port() -> u16 {
 }
 
 fn default_helper_port() -> u16 {
-    57321
+    codex_plus_core::resident_helper::resident_helper_port()
+        .unwrap_or_else(codex_plus_core::protocol_proxy::protocol_proxy_port)
+}
+
+fn resolve_launch_helper_port_with(requested: Option<u16>, active_default: u16) -> u16 {
+    match requested {
+        None | Some(0) => active_default,
+        Some(port)
+            if port == codex_plus_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT
+                && active_default
+                    != codex_plus_core::protocol_proxy::DEFAULT_PROTOCOL_PROXY_PORT =>
+        {
+            active_default
+        }
+        Some(port) => port,
+    }
+}
+
+fn resolve_launch_helper_port(requested: Option<u16>) -> u16 {
+    resolve_launch_helper_port_with(requested, default_helper_port())
 }
 
 /// 查询主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml）状态（#3448）。
@@ -14729,6 +14748,16 @@ mod tests {
         assert_eq!(json["connection"]["state"], "available");
         assert_eq!(json["connection"]["browsers"][0]["headerEnabled"], true);
         assert_eq!(json["connection"]["failedChecks"], 0);
+    }
+
+    #[test]
+    fn resolve_launch_helper_port_follows_active_protocol_proxy_port() {
+        assert_eq!(resolve_launch_helper_port_with(None, 57421), 57421);
+        assert_eq!(resolve_launch_helper_port_with(Some(0), 57421), 57421);
+        assert_eq!(resolve_launch_helper_port_with(Some(57321), 57421), 57421);
+        assert_eq!(resolve_launch_helper_port_with(Some(58888), 57421), 58888);
+        assert_eq!(resolve_launch_helper_port_with(Some(57321), 57321), 57321);
+        assert_eq!(resolve_launch_helper_port_with(Some(57322), 57321), 57322);
     }
 
     #[test]
