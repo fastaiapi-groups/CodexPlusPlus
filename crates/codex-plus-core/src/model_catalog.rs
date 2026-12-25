@@ -499,9 +499,13 @@ fn group_base_url(
         .unwrap_or_default()
 }
 
-/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，剥掉成员前缀；
-/// 默认成员的 slug 本来就是裸名，`[1M]` 这类窗口后缀交给查价的候选名处理。
+/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，Codex 非 ASCII 传输别名是
+/// `cpx-route-<hex>/<上游>`，分别剥掉前缀；默认成员的 slug 本来就是裸名，
+/// `[1M]` 这类窗口后缀交给查价的候选名处理。
 fn entry_upstream_model<'a>(slug: &'a str, group_id: &str) -> &'a str {
+    if let Some(upstream) = crate::gateway::route::strip_codex_transport_alias_prefix(slug) {
+        return upstream;
+    }
     if group_id.trim().is_empty() {
         return slug;
     }
@@ -683,7 +687,8 @@ fn relay_profile_model_ids(profile: &RelayProfile) -> Vec<String> {
             .chain(std::iter::once(profile.model.as_str()))
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(ToString::to_string)
+            .map(|value| crate::model_suffix::parse_model_suffix(value).0)
+            .filter(|value| !value.is_empty())
             .collect(),
     )
 }
@@ -716,12 +721,18 @@ pub fn active_published_model_ids(settings: &crate::settings::BackendSettings) -
         return HashSet::new();
     }
     let mut ids = HashSet::new();
-    for model in relay_profile_model_ids(&profile) {
-        let (stripped, _) = crate::model_suffix::parse_model_suffix(&model);
+    for model in profile
+        .model_list
+        .split(['\r', '\n', ','])
+        .chain(std::iter::once(profile.model.as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let (stripped, _) = crate::model_suffix::parse_model_suffix(model);
         if !stripped.is_empty() {
             ids.insert(stripped);
         }
-        ids.insert(model);
+        ids.insert(model.to_string());
     }
     for route in &profile.model_routes {
         let model = route.model.trim();
@@ -756,9 +767,20 @@ fn relay_profile_model_ui_metadata_map(profile: &RelayProfile, models: &[String]
         serde_json::from_str::<Value>(&profile.model_windows)
             .ok()
             .and_then(|value| value.as_object().cloned())
-            .map(|object| object.into_iter()
-                .filter_map(|(key, value)| value.as_str().map(|text| (key, text.to_string())))
-                .collect())
+            .map(|object| {
+                object
+                    .into_iter()
+                    .filter_map(|(key, value)| {
+                        let token = value.as_str().map(ToString::to_string).or_else(|| {
+                            value
+                                .as_u64()
+                                .filter(|tokens| *tokens > 0)
+                                .map(|tokens| tokens.to_string())
+                        })?;
+                        Some((key, token))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
     let fallback = crate::model_suffix::parse_window_token(&profile.context_window);
     for model in models {
@@ -1045,11 +1067,41 @@ enum ConfigSection {
 
 impl ConfigSection {
     fn from_header(header: &str) -> Self {
-        if let Some(name) = header.strip_prefix("profiles.") {
-            return Self::Profile(name.trim_matches('"').to_string());
+        fn single_segment_name(rest: &str) -> Option<String> {
+            let trimmed = rest.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Some(inner) = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .filter(|s| !s.contains('"'))
+            {
+                return (!inner.is_empty()).then(|| inner.to_string());
+            }
+            if let Some(inner) = trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .filter(|s| !s.contains('\''))
+            {
+                return (!inner.is_empty()).then(|| inner.to_string());
+            }
+            // 带子表路径（如 `[model_providers.deepseek.http_headers]`）的不再误判为新的 provider。
+            if trimmed.contains('.') {
+                return None;
+            }
+            Some(trimmed.to_string())
         }
-        if let Some(name) = header.strip_prefix("model_providers.") {
-            return Self::ModelProvider(name.trim_matches('"').to_string());
+
+        if let Some(rest) = header.strip_prefix("profiles.") {
+            return single_segment_name(rest)
+                .map(Self::Profile)
+                .unwrap_or(Self::Other);
+        }
+        if let Some(rest) = header.strip_prefix("model_providers.") {
+            return single_segment_name(rest)
+                .map(Self::ModelProvider)
+                .unwrap_or(Self::Other);
         }
         Self::Other
     }
@@ -1309,16 +1361,31 @@ async fn fetch_models_payload_from_source(
             (models, status, None)
         }
         Ok(Err(error)) => {
-            let (models, status) = failed_source(safe_source, error.to_string());
+            let (models, status) = failed_source(safe_source, error.without_url().to_string());
             (models, status, None)
         }
         Ok(Ok((status_code, body))) => {
-            let (models, status) = interpret_models_response(
+            let (models, mut status) = interpret_models_response(
                 status_code,
                 &body,
                 safe_source,
                 source.protocol,
             );
+            if let Some(message) = status["message"].as_str() {
+                // 有些上游在 401/403 中回显所用的 Key 或私有请求头，不能带到界面或日志里。
+                let mut safe = message.to_owned();
+                for secret in std::iter::once(source.api_key.as_str()).chain(
+                    source.headers.iter()
+                        .filter(|h| crate::gateway::provider_headers::is_secret(&h.key))
+                        .map(|h| h.value.as_str()),
+                ) {
+                    let secret = secret.trim();
+                    if !secret.is_empty() {
+                        safe = safe.replace(secret, "«已脱敏»");
+                    }
+                }
+                status["message"] = json!(crate::config_doctor::redact_secrets(&safe));
+            }
             let payload = if models.is_empty() {
                 None
             } else {
@@ -1339,7 +1406,7 @@ fn interpret_models_response(
     if !(200..300).contains(&status_code) {
         return failed_source(
             safe_source,
-            format!("HTTP {status_code}{}", upstream_error_detail(body)),
+            model_list_error(status_code, body),
         );
     }
     let Some(payload) = payload else {
@@ -1369,6 +1436,21 @@ fn interpret_models_response(
     safe_source["status"] = json!("ok");
     safe_source["models"] = json!(0);
     (Vec::new(), safe_source)
+}
+
+fn model_list_error(status: u16, body: &str) -> String {
+    let detail = upstream_error_detail(body);
+    let normalized = detail.to_ascii_lowercase();
+    let reason = match status {
+        402 | 403 | 429 if ["insufficient account balance", "insufficient balance",
+                            "insufficient_quota", "余额不足", "额度不足"]
+            .iter().any(|s| normalized.contains(s)) =>
+            "上游报告余额或额度不足，请检查该 Key 所属账户的余额和令牌额度。手动添加模型无法解除上游的额度限制。",
+        403 => "上游拒绝读取模型列表，请检查 Key 权限和该接口的访问限制。",
+        404 | 405 => "请核对 Base URL 和模型列表接口。如果上游只提供对话接口，可以手动输入模型名并按回车添加。",
+        _ => return format!("HTTP {status}{detail}"),
+    };
+    format!("HTTP {status}{detail}。{reason}")
 }
 
 fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value) {
@@ -2374,6 +2456,17 @@ mod model_fetch_tests {
     }
 
     #[test]
+    fn model_list_failure_distinguishes_upstream_balance_permission_and_unsupported_endpoint() {
+        let (_, status) = interpret_models_response(403,
+            r#"{"error":{"message":"Insufficient account balance"}}"#, json!({}), None);
+        let message = status["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 403") && message.contains("上游报告余额"));
+        assert!(!model_list_error(403, "not allowed").contains("余额"));
+        assert!(model_list_error(405, "").contains("手动输入模型名"));
+        assert_eq!(model_list_error(429, "rate limited"), "HTTP 429：rate limited");
+    }
+
+    #[test]
     fn interpret_models_response_reports_invalid_json_body() {
         let (_, status) =
             interpret_models_response(200, "<html>502</html>", json!({"id": "t"}), None);
@@ -2731,5 +2824,44 @@ mod price_overlay_tests {
         );
         assert_eq!(entry_upstream_model("deepseek-chat", group), "deepseek-chat");
         assert_eq!(entry_upstream_model("cpx-other/x", ""), "cpx-other/x");
+        let transport = crate::gateway::route::codex_transport_model("catalog(本地分组)/gpt-6.3-astra");
+        assert_eq!(
+            entry_upstream_model(&transport, "catalog(本地分组)"),
+            "gpt-6.3-astra"
+        );
+    }
+
+    #[test]
+    fn parse_codex_config_ignores_provider_subtables_and_handles_quoted_ids() {
+        let config = parse_codex_config(
+            r#"
+model_provider = "deepseek"
+
+[model_providers.deepseek]
+name = "DeepSeek"
+base_url = "https://api.deepseek.com/v1"
+wire_api = "responses"
+
+[model_providers.deepseek.http_headers]
+x-custom = "1"
+base_url = "https://wrong.example/v1"
+
+[model_providers.'local-gateway']
+name = "Local Gateway"
+base_url = "http://127.0.0.1:8787/v1"
+"#,
+        );
+        assert_eq!(config.model_providers.len(), 2);
+        assert!(config.model_providers.contains_key("deepseek"));
+        assert!(config.model_providers.contains_key("local-gateway"));
+        assert!(!config.model_providers.contains_key("deepseek.http_headers"));
+        assert_eq!(
+            config.model_providers["deepseek"].get("base_url").map(String::as_str),
+            Some("https://api.deepseek.com/v1")
+        );
+        assert_eq!(
+            config.model_providers["local-gateway"].get("base_url").map(String::as_str),
+            Some("http://127.0.0.1:8787/v1")
+        );
     }
 }

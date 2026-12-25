@@ -921,7 +921,7 @@ function ExtensionsHero({ host, onHostChange, onOpenPluginMarket }: { host: Exte
 }
 
 /// 工具条右侧的主按钮「对话造拓展」：一键把拓展创作 MCP 接入 Codex；接入后按钮变成「已接入」，再点一次取消接入。
-/// 说明放在悬停里，不再单独占一张卡。
+/// 说明放在悬停里，不再单独占一张卡。接入前后停在同一位置（.ext-creator 的 order），「重启 Codex」不会换到它原来的地方。
 function ExtensionCreatorCard() {
   const [state, setState] = useState<ExtensionCreatorStatus | null>(null);
   const [busy, setBusy] = useState<"connect" | "disconnect" | null>(null);
@@ -1003,7 +1003,7 @@ function BuiltinExtensionsSummary({ builtins }: { builtins: BuiltinExtension[] }
 /// 本地服务的几个页签带上「本地服务」，免得「设置」「路由」看不出是哪一页。
 function managerRouteLabel(id: string): string {
   if (!isKnownRoute(id)) return id;
-  return localServiceRoutes.includes(id) ? `${t("本地服务")} · ${routeTitle(id)}` : routeTitle(id);
+  return id !== "hub" && localServiceRoutes.includes(id) ? `${t("本地服务")} · ${routeTitle(id)}` : routeTitle(id);
 }
 
 /// 本地、市场已安装和我发布的同源包共享开关、设置、发布与本地操作。

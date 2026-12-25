@@ -25,6 +25,7 @@
     pendingRestart: false,
     checks: null,
     root: null,
+    statusTimer: null,
     // 「壁纸透出」提交中 / 提交中又改了的下一个值（{ value }）：松手才提交，连按方向键只发最后一个。
     transparencyBusy: false,
     transparencyQueued: null,
@@ -49,9 +50,36 @@
     return postJson("/dream-skin", { action, ...payload });
   }
 
+  function codexPlusSkinClearStatusTimer() {
+    if (codexPlusSkinState.statusTimer != null) {
+      clearTimeout(codexPlusSkinState.statusTimer);
+      codexPlusSkinState.statusTimer = null;
+    }
+  }
+
+  function codexPlusSkinDismissStatus() {
+    codexPlusSkinClearStatusTimer();
+    codexPlusSkinState.status = "";
+    codexPlusSkinState.tone = "";
+    codexPlusSkinState.pendingRestart = false;
+    codexPlusSkinRender();
+  }
+
   function codexPlusSkinSetStatus(message, tone = "") {
-    codexPlusSkinState.status = String(message || "");
+    codexPlusSkinClearStatusTimer();
+    const text = String(message || "");
+    codexPlusSkinState.status = text;
     codexPlusSkinState.tone = tone;
+    // 非重启的成功提示 2.5 秒后自动收起，避免一直留在皮肤页顶部；需重启或警告/错误保留至用户手动关闭。
+    if (text && tone === "ok") {
+      codexPlusSkinState.statusTimer = setTimeout(() => {
+        codexPlusSkinState.statusTimer = null;
+        if (codexPlusSkinState.pendingRestart || codexPlusSkinState.status !== text) return;
+        codexPlusSkinState.status = "";
+        codexPlusSkinState.tone = "";
+        codexPlusSkinRender();
+      }, 2500);
+    }
   }
 
   function codexPlusSkinTone(result) {
@@ -63,7 +91,17 @@
   /** 命令结果里带回的开关与主题库直接并进状态，页面一次刷新完。 */
   function codexPlusSkinMerge(result) {
     if (!result || !Array.isArray(result.themes)) return;
-    codexPlusSkinState.data = { ...(codexPlusSkinState.data || {}), ...result };
+    const state = codexPlusSkinState;
+    if (result.moduleInstalled === false) {
+      // 不把卸载前的预览、编辑草稿和市场内容留在页面里，迟到的缩略图也不能写回来。
+      Object.assign(state, {
+        data: result, previews: {}, tab: "local", editing: null, market: null, community: null,
+        checks: null, pendingRestart: false, transparencyQueued: null,
+      });
+      if (typeof detachCodexPlusDreamSkinRuntime === "function") detachCodexPlusDreamSkinRuntime();
+      return;
+    }
+    state.data = { ...(state.data || {}), ...result };
   }
 
   async function codexPlusSkinLoad() {
@@ -81,10 +119,13 @@
   /** 预览图逐个取（有的主题图很大，不并发）；取到就地换进卡片，不重绘整页。 */
   async function codexPlusSkinLoadPreviews() {
     const state = codexPlusSkinState;
+    const previews = state.previews;
     for (const theme of state.data?.themes || []) {
-      if (!theme.hasPreview || theme.key in state.previews) continue;
+      if (!(theme.hasPreview || (theme.builtin && state.data?.sampleInstalled)) || theme.key in previews) continue;
       state.previews[theme.key] = "";
       const result = await codexPlusSkinRequest("preview", { key: theme.key });
+      // 卸载、换图或关闭页面后，不允许迟到的旧预览重新展示。
+      if (previews !== state.previews || !state.root?.isConnected) return;
       const safeUrl = codexPlusSkinSafePreviewUrl(result?.url);
       state.previews[theme.key] = safeUrl;
       if (!safeUrl) continue;
@@ -111,8 +152,9 @@
 
   async function codexPlusSkinActivate(key) {
     const result = await codexPlusSkinRun(`activate:${key}`, "activate", { key });
-    if (result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = result.savedForNextLaunch === true;
+    if (result?.status === "ok" || result?.status === "pending_restart") {
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.savedForNextLaunch === true;
+      if (codexPlusSkinState.pendingRestart) codexPlusSkinClearStatusTimer();
       codexPlusSkinRender();
     }
   }
@@ -120,7 +162,8 @@
   async function codexPlusSkinRestore() {
     const result = await codexPlusSkinRun("restore", "restore", {});
     if (result?.status === "pending_restart" || result?.status === "ok") {
-      codexPlusSkinState.pendingRestart = true;
+      codexPlusSkinState.pendingRestart = result.status === "pending_restart" || result.restartRequired === true;
+      if (codexPlusSkinState.pendingRestart) codexPlusSkinClearStatusTimer();
       codexPlusSkinRender();
     }
   }
@@ -310,12 +353,8 @@
       return codexPlusSkinRender();
     }
     const config = JSON.parse(JSON.stringify(result.config));
-    // 与管理器「保存」一致：内置主题另存成新主题，名字是默认名时改成「副本」。
-    if (result.builtin) {
-      config.id = `theme-${Date.now()}`;
-      if (config.name === "Dream Skin") config.name = "Dream Skin 副本";
-    }
-    codexPlusSkinState.editing = { key: theme.key, config, media: null, dirty: result.builtin === true, companionError: "", builtin: result.builtin === true };
+    // 编辑内置主题保持原名与原配置；真正点保存时由后端就地落成 stored 主题并隐藏内置项（#3888）。
+    codexPlusSkinState.editing = { key: theme.key, config, media: null, dirty: false, companionError: "", builtin: result.builtin === true };
     codexPlusSkinRender();
     codexPlusSkinState.root?.querySelector(".codex-plus-skin-editor")?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
@@ -327,9 +366,12 @@
       codexPlusSkinSetStatus("请填写主题名称。", "error");
       return codexPlusSkinRender();
     }
-    const result = await codexPlusSkinRun("save", "save", { config: editing.config, media: editing.media }, { reloadPreviews: true });
+    const payload = editing.builtin
+      ? { config: editing.config, media: editing.media, replaceBuiltin: true }
+      : { config: editing.config, media: editing.media };
+    const result = await codexPlusSkinRun("save", "save", payload, { reloadPreviews: true });
     if (result?.status !== "ok") return;
-    const key = `stored:${editing.config.id}`;
+    const key = result.savedKey || (result.savedId ? `stored:${result.savedId}` : `stored:${editing.config.id}`);
     codexPlusSkinState.editing = null;
     codexPlusSkinRender();
     if (apply) await codexPlusSkinActivate(key);
@@ -339,7 +381,8 @@
     const answer = await codexPlusAsk({ title: "重命名主题", input: { default: theme.name, placeholder: "输入新的主题名称" }, options: [{ value: "ok", label: "重命名" }] });
     const name = String(answer?.text || "").trim();
     if (!answer || !name || name === theme.name) return;
-    await codexPlusSkinRun(`rename:${theme.key}`, "rename", { id: theme.id, name });
+    if (codexPlusSkinState.editing?.key === theme.key) codexPlusSkinState.editing = null;
+    await codexPlusSkinRun(`rename:${theme.key}`, "rename", { id: theme.id, name }, { reloadPreviews: theme.builtin === true });
   }
 
   async function codexPlusSkinDelete(theme) {
@@ -347,6 +390,45 @@
     if (!answer) return;
     if (codexPlusSkinState.editing?.key === theme.key) codexPlusSkinState.editing = null;
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
+  }
+
+  async function codexPlusSkinRestoreBuiltin() {
+    await codexPlusSkinRun("restore-builtin", "restoreBuiltin", {}, { reloadPreviews: true });
+  }
+
+  async function codexPlusSkinChangeModule() {
+    const state = codexPlusSkinState;
+    const install = state.data?.moduleInstalled === false;
+    const action = install ? "installModule" : "uninstallModule";
+    const answer = await codexPlusAsk({
+      title: install ? "安装皮肤拓展" : "卸载皮肤拓展",
+      message: install
+        ? "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。"
+        : "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。",
+      options: [{ value: action, label: install ? "安装" : "卸载" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    if ((state.data?.moduleInstalled === false) !== install) return;
+    await codexPlusSkinRun("module", action, { confirmed: true }, { reloadPreviews: true });
+  }
+
+  async function codexPlusSkinChangeSample() {
+    const state = codexPlusSkinState;
+    const installed = state.data?.sampleInstalled === true;
+    const action = installed ? "uninstallSample" : "installSample";
+    const answer = await codexPlusAsk({
+      title: installed ? "卸载旧版示例壁纸" : "安装旧版示例壁纸",
+      message: installed
+        ? "移除旧版人物壁纸，保留自定义主题及图片。"
+        : "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。",
+      options: [{ value: action, label: installed ? "卸载" : "安装" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    const result = await codexPlusSkinRun("sample", action, { confirmed: true }, { reloadPreviews: true });
+    if (result?.savedForNextLaunch) {
+      state.pendingRestart = true;
+      codexPlusSkinRender();
+    }
   }
 
   async function codexPlusSkinCheck() {
@@ -401,17 +483,17 @@
         theme.kind === "activeUnsaved" ? '<span class="codex-plus-skin-badge" data-tone="warn">未存进主题库</span>' : "",
         theme.modified ? '<span class="codex-plus-skin-badge" data-tone="warn">已修改</span>' : "",
       ].join("");
-      const stored = theme.kind === "stored";
+      const manageable = theme.kind === "stored" || theme.builtin;
       return `<div class="codex-plus-skin-card" data-active="${String(using)}">
         ${codexPlusSkinThemeSwatch(theme, theme.name)}
         <div class="codex-plus-skin-card-body">
           <div class="codex-plus-skin-card-title" title="${escapeHtml(theme.name)}">${escapeHtml(theme.name)}</div>
           <div class="codex-plus-skin-card-badges">${badges}</div>
           <div class="codex-plus-skin-card-actions">
-            ${using ? "" : codexPlusSkinButton("activate", "应用", `data-key="${escapeHtml(theme.key)}" data-primary="true"`, `activate:${theme.key}`)}
+            ${using && !theme.modified ? "" : codexPlusSkinButton("activate", "应用", `data-key="${escapeHtml(theme.key)}" data-primary="true"`, `activate:${theme.key}`)}
             ${codexPlusSkinButton("edit", "编辑", `data-key="${escapeHtml(theme.key)}"`)}
-            ${stored ? codexPlusSkinButton("rename", "重命名", `data-key="${escapeHtml(theme.key)}"`) : ""}
-            ${stored && !theme.active ? codexPlusSkinButton("delete", "删除", `data-key="${escapeHtml(theme.key)}" data-danger="true"`) : ""}
+            ${manageable ? codexPlusSkinButton("rename", "重命名", `data-key="${escapeHtml(theme.key)}"`) : ""}
+            ${manageable && !using ? codexPlusSkinButton("delete", "删除", `data-key="${escapeHtml(theme.key)}" data-danger="true"`) : ""}
           </div>
         </div>
       </div>`;
@@ -493,6 +575,21 @@
       + sliderRow("offsetY", "垂直偏移", "调整壁纸在窗口内的垂直焦点位置（0% 顶部，50% 居中，100% 底部）。", 0, 100, adjust.offsetY, "%");
   }
 
+  /** 仅允许合法 CSS 颜色（hex / rgb(a) / hsl(a) / var(--*) / ASCII 颜色关键字），防止内联样式注入。 */
+  function safeCssColor(value) {
+    const text = typeof value === "string" ? value.trim() : "";
+    if (!text || text.length > 128 || /[;"'\\{}<>\r\n]/.test(text) || /url\s*\(/i.test(text)) {
+      return "transparent";
+    }
+    if (/^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(text)) return text;
+    if (/^var\(\s*--[a-zA-Z0-9_-]{1,64}\s*\)$/.test(text)) return text;
+    if (/^[a-zA-Z]{1,32}$/.test(text)) return text;
+    if (/^(?:rgba?|hsla?)\(\s*(?:\d+(?:\.\d+)?%?(?:deg|rad|grad|turn)?|\.\d+%?)(?:(?:\s*[,/]\s*|\s+)(?:\d+(?:\.\d+)?%?(?:deg|rad|grad|turn)?|\.\d+%?)){2,3}\s*\)$/i.test(text)) {
+      return text;
+    }
+    return "transparent";
+  }
+
   function codexPlusSkinEditor() {
     const editing = codexPlusSkinState.editing;
     if (!editing) return "";
@@ -504,9 +601,9 @@
     const textRows = codexPlusSkinTextFields.map(([field, label]) => codexPlusSkinRow(label, "", input(field, config[field]))).join("");
     const colorRows = windows
       ? codexPlusSkinRow("外观模式", "亮暗模式直接控制 Codex 外观。", codexPlusSkinSegmented("appearance", ["light", "dark"].includes(config.appearance) ? config.appearance : "auto", [["auto", "自动"], ["light", "亮色"], ["dark", "暗色"]], "外观模式"))
-        + codexPlusSkinRow("强调色", "留空时自动从主题图片提取。", `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(config.palette?.accent || "transparent")}"></span>${input("palette.accent", config.palette?.accent || "", 'placeholder="跟随图片配色"')}</span>`)
+        + codexPlusSkinRow("强调色", "留空时自动从主题图片提取。", `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(safeCssColor(config.palette?.accent))}"></span>${input("palette.accent", config.palette?.accent || "", 'placeholder="跟随图片配色"')}</span>`)
       : codexPlusSkinColorFields.map(([key, label]) => codexPlusSkinRow(label, "",
-        `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(colors[key] || "transparent")}"></span>${input(`colors.${key}`, colors[key] || "", 'placeholder="#RRGGBB"')}</span>`)).join("");
+        `<span class="codex-plus-skin-color"><span class="codex-plus-skin-swatch" style="background:${escapeHtml(safeCssColor(colors[key]))}"></span>${input(`colors.${key}`, colors[key] || "", 'placeholder="#RRGGBB"')}</span>`)).join("");
     const mediaName = editing.media ? editing.media.name : "沿用主题现在的图片或视频";
     const companionRows = [
       codexPlusSkinRow("输入框旁照片", editing.companionError ? `<span class="codex-plus-skin-error">${escapeHtml(editing.companionError)}</span>` : "显示在 Codex 输入框的左侧或右侧；180 KB 以内的 PNG、JPEG、WebP 或 GIF。",
@@ -553,9 +650,21 @@
     const banner = state.status || state.pendingRestart
       ? `<div class="codex-plus-skin-banner" data-tone="${escapeHtml(state.pendingRestart && !state.status ? "warn" : state.tone || "info")}" role="${state.tone === "error" ? "alert" : "status"}">
           <span>${escapeHtml(state.status || "皮肤设置已保存，重启 Codex 后完整生效。")}</span>
-          ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
+          <span class="codex-plus-skin-banner-actions">
+            ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
+            <button type="button" class="codex-plus-skin-banner-close" data-skin-action="dismiss-status" aria-label="关闭提示" title="关闭提示">×</button>
+          </span>
         </div>`
       : "";
+    if (data.moduleInstalled === false) {
+      root.innerHTML = `<div class="codex-plus-skin">
+        ${banner}
+        <div class="codex-plus-settings-card">
+          ${codexPlusSkinRow("皮肤拓展", "按需安装，可自定义壁纸和窗口外观。安装后需手动启用。", codexPlusSkinButton("module", "安装", "", "module"))}
+        </div>
+      </div>`;
+      return;
+    }
     const checks = state.checks
       ? (state.checks.checks || []).map((check) => `<div class="codex-plus-skin-check" data-level="${escapeHtml(check.level)}"><strong>${escapeHtml(check.label)}</strong>${escapeHtml(check.message)}</div>`).join("") || escapeHtml(state.checks.message || "")
       : "确认 Codex 里的皮肤有没有装上、素材有没有加载。";
@@ -564,7 +673,8 @@
       <div class="codex-plus-provider-segmented" role="tablist" aria-label="主题来源">${[["local", "我的主题"], ["community", "DreamSkin 社区"], ["market", "主题市场"]].map(([id, text]) =>
         `<button type="button" role="tab" aria-checked="${String(state.tab === id)}" aria-selected="${String(state.tab === id)}" data-skin-tab="${id}">${text}${counts[id] != null ? ` · ${counts[id]}` : ""}</button>`).join("")}</div>
       <div class="codex-plus-skin-toolbar-actions">${state.tab === "local"
-        ? `<label class="codex-plus-action-button codex-plus-skin-file">从图片或视频新建<input type="file" accept="${codexPlusSkinMediaAccept}" data-skin-file="create" hidden></label>
+        ? `${data.builtinHidden === true ? codexPlusSkinButton("restore-builtin", "恢复内置主题", "", "restore-builtin") : ""}
+           <label class="codex-plus-action-button codex-plus-skin-file">从图片或视频新建<input type="file" accept="${codexPlusSkinMediaAccept}" data-skin-file="create" hidden></label>
            <label class="codex-plus-action-button codex-plus-skin-file">导入主题包<input type="file" accept=".zip" data-skin-file="import" hidden></label>`
         : codexPlusSkinButton("catalog-refresh", "刷新", `data-kind="${state.tab}"`, `catalog:${state.tab}`)}</div>
     </div>`;
@@ -576,8 +686,10 @@
         ${codexPlusSkinRow("启用皮肤", stateText, `<button type="button" class="codex-plus-toggle" role="switch" aria-label="启用皮肤" aria-checked="${String(enabled)}" data-enabled="${String(enabled)}" data-pending="${String(Boolean(state.busy))}" data-skin-action="toggle" ${state.busy ? "disabled" : ""}><span></span></button>`)}
         ${codexPlusSkinTransparencyRow()}
         ${codexPlusSkinWallpaperAdjustRows()}
+        ${codexPlusSkinRow("旧版示例壁纸", data.sampleInstalled ? "已安装人物壁纸，可单独卸载。" : "未安装。也可以使用自己的图片或视频。", codexPlusSkinButton("sample", data.sampleInstalled ? "卸载" : "安装", "", "sample"))}
         ${codexPlusSkinRow("恢复 Codex 原始外观", "关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响。", codexPlusSkinButton("restore", "恢复", "", "restore"))}
         ${codexPlusSkinRow("检查运行状态", checks, codexPlusSkinButton("check", "检查", "", "status"))}
+        ${codexPlusSkinRow("皮肤拓展", "卸载后保留个人主题和素材。", codexPlusSkinButton("module", "卸载", "", "module"))}
       </div>
       ${tabs}
       ${body}
@@ -636,7 +748,7 @@
     }
     editing.dirty = true;
     const swatch = target.closest(".codex-plus-skin-color")?.querySelector(".codex-plus-skin-swatch");
-    if (swatch) swatch.style.background = value || "transparent";
+    if (swatch) swatch.style.background = safeCssColor(value);
   }
 
   async function codexPlusSkinHandleChange(event) {
@@ -685,12 +797,20 @@
     const theme = (state.data?.themes || []).find((item) => item.key === button.dataset.key);
     switch (button.dataset.skinAction) {
       case "reload": return codexPlusSkinLoad();
+      case "dismiss-status": return codexPlusSkinDismissStatus();
       case "toggle": {
         if (state.data?.enabled === true && state.data?.paused !== true) return codexPlusSkinRestore();
         const active = (state.data?.themes || []).find((item) => item.active) || state.data?.themes?.[0];
-        return active ? codexPlusSkinActivate(active.key) : undefined;
+        if (!active) {
+          codexPlusSkinSetStatus("当前没有可用主题，请先安装主题或恢复内置主题。", "warn");
+          return codexPlusSkinRender();
+        }
+        return codexPlusSkinActivate(active.key);
       }
       case "restore": return codexPlusSkinRestore();
+      case "restore-builtin": return codexPlusSkinRestoreBuiltin();
+      case "module": return event.isTrusted ? codexPlusSkinChangeModule() : undefined;
+      case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();
       case "transparency-follow": return codexPlusSkinSetTransparency(null);
       case "wallpaper-adjust-reset":
@@ -738,6 +858,7 @@
       container.removeEventListener("click", onClick);
       container.removeEventListener("input", codexPlusSkinHandleInput);
       container.removeEventListener("change", onChange);
+      codexPlusSkinClearStatusTimer();
       if (state.root === container) state.root = null;
     };
   }

@@ -436,6 +436,8 @@ pub async fn classify_intent(
         prepared.protocol = prepared.protocol_for_model(&candidate.upstream_model);
         let prepared_candidate = GatewayCandidate {
             relay: prepared,
+            // 意图分类器请求固定使用极小的 max_output_tokens（32），不套供应商的对话输出上限。
+            max_output_tokens: None,
             ..candidate
         };
         let mut body = build_intent_classifier_body(&routing.intent, &signals.last_user_text);
@@ -617,7 +619,7 @@ fn detect_tool_count(request: &Value) -> u32 {
 }
 
 /// 提取最新一条包含文本的用户消息内容（跨 Responses / Anthropic / Chat / Gemini）。
-fn extract_last_user_text(request: &Value) -> String {
+pub(super) fn extract_last_user_text(request: &Value) -> String {
     // 1. Responses：`input`（字符串或消息数组）
     if let Some(input) = request.get("input") {
         match input {

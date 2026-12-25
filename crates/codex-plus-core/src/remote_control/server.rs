@@ -43,6 +43,9 @@ const PUSH_COALESCE: Duration = Duration::from_millis(80);
 /// 推送连接每隔多久复查一次设备是否被吊销。
 const REVALIDATE_EVERY: Duration = Duration::from_secs(3);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(20);
+const WS_IDLE_PONG_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 入口类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +61,7 @@ pub struct ServerContext {
     pub token: String,
     pub port: u16,
     pub scope: Scope,
-    /// Cloudflare 隧道状态（仅 `Scope::Tunnel` 用于校验当前公网 Host）。
+    /// 公网隧道状态（仅 `Scope::Tunnel` 用于校验当前公网 Host）。
     pub tunnel: Option<super::tunnel::State>,
 }
 
@@ -76,6 +79,7 @@ pub(crate) async fn serve_with_connections(listener: TcpListener, context: Arc<S
             result = listener.accept() => result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         }) else { continue };
+        let _ = stream.set_nodelay(true);
         let context = context.clone();
         connections.spawn(async move {
             let _ = handle_connection(stream, peer, context).await;
@@ -99,6 +103,7 @@ pub(crate) async fn serve_tls_with_connections(
             result = listener.accept() => result,
             _ = connections.join_next(), if !connections.is_empty() => continue,
         }) else { continue };
+        let _ = stream.set_nodelay(true);
         let context = context.clone();
         let acceptor = acceptor.clone();
         connections.spawn(async move {
@@ -127,31 +132,35 @@ impl HttpRequest {
 
 /// 只读请求头（以及顺带读到的那一点请求体）。请求体等认证通过再读，免得没配对的人也能让我们收大文件。
 async fn read_request<S: Connection>(stream: &mut S) -> anyhow::Result<HttpRequest> {
-    let mut buffer = Vec::with_capacity(2048);
-    let header_end = loop {
-        let mut chunk = [0u8; 2048];
-        let read = stream.read(&mut chunk).await?;
-        if read == 0 {
-            bail!("连接已关闭");
-        }
-        buffer.extend_from_slice(&chunk[..read]);
-        if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position;
-        }
-        if buffer.len() > MAX_HEADER_BYTES {
-            bail!("请求头过大");
-        }
-    };
-    let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-    let request = parse_head(&head)?;
-    let content_length = request
-        .headers
-        .get("content-length")
-        .map(|value| value.parse::<usize>())
-        .transpose()
-        .context("Content-Length 无效")?
-        .unwrap_or(0);
-    Ok(HttpRequest { body: buffer[header_end + 4..].to_vec(), content_length, ..request })
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, async {
+        let mut buffer = Vec::with_capacity(2048);
+        let header_end = loop {
+            let mut chunk = [0u8; 2048];
+            let read = stream.read(&mut chunk).await?;
+            if read == 0 {
+                bail!("连接已关闭");
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+            if buffer.len() > MAX_HEADER_BYTES {
+                bail!("请求头过大");
+            }
+        };
+        let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let request = parse_head(&head)?;
+        let content_length = request
+            .headers
+            .get("content-length")
+            .map(|value| value.parse::<usize>())
+            .transpose()
+            .context("Content-Length 无效")?
+            .unwrap_or(0);
+        Ok(HttpRequest { body: buffer[header_end + 4..].to_vec(), content_length, ..request })
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("读取请求超时"))?
 }
 
 /// 读完请求体（不超过 `limit`）。
@@ -162,7 +171,9 @@ async fn read_body<S: Connection>(stream: &mut S, request: &mut HttpRequest, lim
     }
     while request.body.len() < length {
         let mut chunk = vec![0u8; (length - request.body.len()).min(64 * 1024)];
-        let read = stream.read(&mut chunk).await?;
+        let read = tokio::time::timeout(REQUEST_READ_TIMEOUT, stream.read(&mut chunk))
+            .await
+            .map_err(|_| anyhow::anyhow!("读取请求体超时"))??;
         if read == 0 {
             bail!("请求体不完整");
         }
@@ -244,7 +255,7 @@ pub fn lan_host_allowed(host: Option<&str>, port: u16) -> bool {
     (name.ends_with(".local") || name.ends_with(".ts.net") || name == "localhost") && name.split('.').all(valid_label)
 }
 
-/// Cloudflare 隧道入口的 Host：只允许当前在线的隧道公网域名（忽略默认 `:443` 端口）。
+/// 公网隧道入口的 Host：只允许当前在线的隧道公网域名（忽略默认 `:443` 端口）。
 pub fn tunnel_host_allowed(host: Option<&str>, expected: Option<&str>) -> bool {
     let (Some(host), Some(expected)) = (host, expected) else {
         return false;
@@ -281,6 +292,10 @@ fn provided_token(request: &HttpRequest) -> Option<String> {
 
 fn client_source(request: &HttpRequest, context: &ServerContext, peer: &SocketAddr) -> String {
     if context.scope == Scope::Tunnel {
+        // OpenTunnel 将 TLS 字节直送本机，访客能自行填写任何 HTTP 代理头。
+        if context.tunnel.as_ref().is_some_and(super::tunnel::State::is_opentunnel) {
+            return "OpenTunnel".to_string();
+        }
         if let Some(ip) = request.header("cf-connecting-ip").map(str::trim).filter(|s| !s.is_empty()) {
             return format!("Cloudflare ({ip})");
         }
@@ -309,7 +324,13 @@ pub fn required_role(method: &str, segments: &[&str]) -> Role {
         ("GET", _) => Role::View,
         // 标记加加的消息已读：只读设备也能看加加。
         ("POST", ["jiajia", "read"]) => Role::View,
-        ("POST", ["threads", _, "settings"] | ["threads", _, "requests", _] | ["automations"]) => Role::Full,
+        (
+            "POST",
+            ["threads", _, "settings"]
+            | ["threads", _, "requests", _]
+            | ["automations"]
+            | ["jiajia", "settings" | "memory" | "clear" | "avatar"],
+        ) => Role::Full,
         _ => Role::Message,
     }
 }
@@ -424,7 +445,7 @@ async fn handle_connection<S: Connection>(mut stream: S, peer: SocketAddr, conte
         }
         let socket = upgrade_websocket(stream, &request).await?;
         let _ = crate::diagnostic_log::append_diagnostic_log("remote_control.mirror_started", json!({ "by": principal.describe() }));
-        let result = super::mirror::run(socket, context.service.debug_port(), || still_authorized(&principal)).await;
+        let result = super::mirror::run(socket, context.service.debug_port(), || still_authorized(&principal, Role::Full)).await;
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "remote_control.mirror_stopped",
             json!({ "by": principal.describe(), "error": result.as_ref().err().map(|error| error.to_string()) }),
@@ -547,6 +568,20 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
         ("GET", ["me"]) => {
             let mut me = principal.describe();
             me["host"] = json!(super::host_display_name());
+            me["connection"] = json!(match context.scope {
+                Scope::Loopback => "loopback",
+                Scope::Lan => {
+                    let host = request.header("host").unwrap_or_default().to_ascii_lowercase();
+                    let name = host.split(':').next().unwrap_or_default();
+                    if name.ends_with(".ts.net") || name.parse::<IpAddr>().is_ok_and(|ip| super::tls::is_tailscale(&ip)) {
+                        "tailscale"
+                    } else {
+                        "lan"
+                    }
+                }
+                Scope::Tunnel if context.tunnel.as_ref().is_some_and(super::tunnel::State::is_opentunnel) => "opentunnel",
+                Scope::Tunnel => "cloudflare",
+            });
             Ok(me)
         }
         ("GET", ["status"]) => Ok(service.status().await),
@@ -582,10 +617,16 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
         ("POST", ["threads"]) => {
             let body = json_body(request)?;
             let cwd = text_field(&body, "cwd")?;
-            let name = body.get("name").and_then(Value::as_str).filter(|name| !name.trim().is_empty()).unwrap_or("远程会话");
-            let thread_id = service.create_thread(&cwd, name).await?;
+            let explicit_name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty());
             let text = body.get("text").and_then(Value::as_str).unwrap_or_default().trim().to_string();
             let attachments = super::uploads::attachments_from(&body)?;
+            let thread_id = service
+                .create_thread_with_options(&cwd, explicit_name, &text, &attachments)
+                .await?;
             if !text.is_empty() || !attachments.is_empty() {
                 service.send_with(&thread_id, &text, &attachments).await?;
             }
@@ -636,7 +677,11 @@ async fn route(request: &HttpRequest, segments: &[&str], context: &ServerContext
         ("POST", ["jiajia", "messages"]) => {
             let body = json_body(request)?;
             let text = text_field(&body, "text")?;
-            service.jiajia().send(&text, principal_name(principal), principal.role()).await
+            let origin = match principal {
+                Principal::Master => super::jiajia::SenderOrigin::Local,
+                Principal::Device { .. } => super::jiajia::SenderOrigin::Device,
+            };
+            service.jiajia().send_from(&text, principal_name(principal), principal.role(), origin).await
         }
         ("POST", ["jiajia", "interrupt"]) => service.jiajia().interrupt().await,
         ("POST", ["jiajia", "settings"]) => service.jiajia().update_settings(&json_body(request)?).await,
@@ -661,10 +706,10 @@ pub fn websocket_accept(key: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
 }
 
-pub(super) fn still_authorized(principal: &Principal) -> bool {
+pub(super) fn still_authorized(principal: &Principal, min_role: Role) -> bool {
     match principal {
         Principal::Master => true,
-        Principal::Device { id, .. } => devices::device_exists(id),
+        Principal::Device { id, .. } => devices::device_has_role(id, min_role),
     }
 }
 
@@ -688,12 +733,18 @@ async fn stream_thread<S: Connection>(
 ) -> anyhow::Result<()> {
     let socket = upgrade_websocket(stream, request).await?;
     let (output, input) = socket.split();
-    stream_updates(output, input, request, context, principal, thread_id).await
+    stream_updates(output, input, request, context, principal, thread_id, true).await
 }
 
 /// WebSocket 与手机 QUIC 流共享快照、增量、确认、撤权和背压逻辑。
 pub(super) async fn stream_updates<S, R, E>(
-    mut socket: S, mut input: R, request: &HttpRequest, context: Arc<ServerContext>, principal: Principal, thread_id: String,
+    mut socket: S,
+    mut input: R,
+    request: &HttpRequest,
+    context: Arc<ServerContext>,
+    principal: Principal,
+    thread_id: String,
+    ws_keepalive: bool,
 ) -> anyhow::Result<()>
 where
     S: futures_util::Sink<Message, Error = E> + Unpin,
@@ -728,6 +779,12 @@ where
     let frame = |sync: &mut Option<super::sync::ViewStream>, view: Value| {
         context.service.register_thread_images(&thread_id, &view);
         match sync {
+            Some(session) if request.query.contains_key("resume") => send(session.resumable_frame(
+                view,
+                request.query.get("have").map(String::as_str),
+                &request.query["resume"],
+                request.query.get("lastSeq").map(String::as_str),
+            )),
             Some(session) => send(session.frame(view, request.query.get("have").map(String::as_str))),
             None => send(json!({ "type": "view", "view": view })),
         }
@@ -737,6 +794,8 @@ where
         None => return Ok(()),
     }
     let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
+    let mut ping_interval = tokio::time::interval_at(tokio::time::Instant::now() + WS_PING_INTERVAL, WS_PING_INTERVAL);
+    let mut last_activity = tokio::time::Instant::now();
     loop {
         tokio::select! {
             changed = updates.changed(), if sync.as_ref().is_none_or(|s| s.ready()) => {
@@ -745,7 +804,7 @@ where
                 }
                 tokio::time::sleep(PUSH_COALESCE).await;
                 updates.borrow_and_update();
-                if !still_authorized(&principal) {
+                if !still_authorized(&principal, Role::View) {
                     let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
                     break;
                 }
@@ -759,7 +818,7 @@ where
                 }
             }
             _ = revalidate.tick() => {
-                if !still_authorized(&principal) {
+                if !still_authorized(&principal, Role::View) {
                     let _ = socket.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
                     break;
                 }
@@ -767,17 +826,40 @@ where
                     break;
                 }
             }
+            _ = ping_interval.tick(), if ws_keepalive => {
+                if last_activity.elapsed() >= WS_IDLE_PONG_TIMEOUT {
+                    break;
+                }
+                if socket.send(Message::Ping(Default::default())).await.is_err() {
+                    break;
+                }
+            }
             incoming = input.next() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(Message::Text(text))) if sync.is_some() && text.len() < 80 => {
-                        if text == "ping" {
-                            socket.send(send(json!({"type":"pong"}))).await?;
-                        } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
-                            if let (Some(s), Some(seq)) = (&mut sync, value["ack"].as_u64()) {
-                                s.ack(seq);
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_activity = tokio::time::Instant::now();
+                        if ws_keepalive && socket.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(text))) => {
+                        last_activity = tokio::time::Instant::now();
+                        if sync.is_some() && text.len() < 80 {
+                            if text == "ping" {
+                                socket.send(send(json!({"type":"pong"}))).await?;
+                            } else if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                                if let (Some(s), Some(seq)) = (&mut sync, value["ack"].as_u64()) {
+                                    s.ack(seq);
+                                }
                             }
                         }
+                    }
+                    Some(Ok(Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
                     }
                     _ => {}
                 }
@@ -792,7 +874,7 @@ where
 async fn stream_jiajia<S: Connection>(stream: S, request: &HttpRequest, context: Arc<ServerContext>, principal: Principal) -> anyhow::Result<()> {
     let socket = upgrade_websocket(stream, request).await?;
     let (output, input) = socket.split();
-    stream_jiajia_channel(output, input, context, principal).await
+    stream_jiajia_channel(output, input, context, principal, true).await
 }
 
 /// WebSocket 与手机 QUIC 流共用的加加实时推送。
@@ -801,6 +883,7 @@ pub(super) async fn stream_jiajia_channel<O, I, E>(
     mut input: I,
     context: Arc<ServerContext>,
     principal: Principal,
+    ws_keepalive: bool,
 ) -> anyhow::Result<()>
 where
     O: futures_util::Sink<Message> + Unpin,
@@ -815,6 +898,8 @@ where
         return Ok(());
     }
     let mut revalidate = tokio::time::interval(REVALIDATE_EVERY);
+    let mut ping_interval = tokio::time::interval_at(tokio::time::Instant::now() + WS_PING_INTERVAL, WS_PING_INTERVAL);
+    let mut last_activity = tokio::time::Instant::now();
     loop {
         tokio::select! {
             changed = updates.changed() => {
@@ -823,7 +908,7 @@ where
                 }
                 tokio::time::sleep(PUSH_COALESCE).await;
                 updates.borrow_and_update();
-                if !still_authorized(&principal) {
+                if !still_authorized(&principal, Role::View) {
                     let _ = output.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
                     break;
                 }
@@ -836,14 +921,34 @@ where
                 }
             }
             _ = revalidate.tick() => {
-                if !still_authorized(&principal) {
+                if !still_authorized(&principal, Role::View) {
                     let _ = output.send(send(json!({ "type": "revoked", "reason": "这台设备已被移除" }))).await;
+                    break;
+                }
+            }
+            _ = ping_interval.tick(), if ws_keepalive => {
+                if last_activity.elapsed() >= WS_IDLE_PONG_TIMEOUT {
+                    break;
+                }
+                if output.send(Message::Ping(Default::default())).await.is_err() {
                     break;
                 }
             }
             incoming = input.next() => {
                 match incoming {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        last_activity = tokio::time::Instant::now();
+                        if ws_keepalive && output.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(_))) | Some(Ok(Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                     _ => {}
                 }
             }

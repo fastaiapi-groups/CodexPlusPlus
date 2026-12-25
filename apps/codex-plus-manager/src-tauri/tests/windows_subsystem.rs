@@ -76,7 +76,11 @@ fn manager_close_minimizes_to_tray_without_confirmation() {
     assert!(lib_rs.contains("let _ = close_event_window.hide();"));
     assert!(!lib_rs.contains("startup_is_transient()"));
     // 登录启动可以按已有设置隐藏窗口，手动打开仍保持可见。
-    assert!(lib_rs.contains("build_main_window(app.handle(), url, !start_minimized)"));
+    // #3794 / #3909：窗口先按隐藏创建，等前端就绪（或兜底超时）后再在主线程显示，避免闪一帧空白。
+    assert!(lib_rs.contains("build_main_window(app.handle(), url, false)"));
+    assert!(lib_rs.contains("main_window_wait_ready().await"));
+    assert!(lib_rs.contains("schedule_show_main_window_when_ready"));
+    assert!(lib_rs.contains("reveal_main_window_now(&ready_app, window, maximize)"));
     assert!(lib_rs.contains(".visible(visible)"));
     assert!(lib_rs.contains("codex_plus_launcher::shutdown()"));
     assert!(!app_tsx.contains("CloseConfirmDialog"));
@@ -264,15 +268,25 @@ fn windows_binaries_run_as_invoker_without_administrator_privileges() {
         .join("scripts/installer/windows/CodexPlusPlus.nsi");
     let windows_installer =
         std::fs::read_to_string(&windows_installer).expect("read windows installer");
+    let windows_integration = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("crates/codex-plus-core/src/windows_integration.rs");
+    let windows_integration =
+        std::fs::read_to_string(&windows_integration).expect("read windows_integration.rs");
 
     assert!(manager_build.contains("windows-app-manifest.xml"));
     assert!(launcher_build.contains("windows-app-manifest.xml"));
     // Elevated launcher processes also elevate Codex, so Explorer file drops are blocked by UIPI.
     assert!(windows_manifest.contains("asInvoker"));
     assert!(!windows_manifest.contains("requireAdministrator"));
+    assert!(!windows_manifest.contains("highestAvailable"));
     assert!(windows_manifest.contains("Microsoft.Windows.Common-Controls"));
     assert!(windows_installer.contains("RequestExecutionLevel user"));
     assert!(!windows_installer.contains("RequestExecutionLevel admin"));
+    assert!(!windows_integration.contains("SLDF_RUNAS_USER"));
 }
 
 #[test]
@@ -333,7 +347,10 @@ fn macos_packager_builds_one_visible_native_gui_with_legacy_update_shim() {
     ));
     assert!(script.contains("printf '%s\\n' \"Codex++ 管理工具.app\" > \"$STAGE/.hidden\""));
     assert!(script.contains("chflags hidden \"$STAGE/Codex++ 管理工具.app\""));
-    assert!(script.contains("set visible of item \"Codex++ 管理工具.app\" to false"));
+    assert!(script.contains("-format UDZO"));
+    assert!(!script.contains("dmg-background"));
+    assert!(!script.contains(".background"));
+    assert!(!script.contains("osascript"));
     assert!(script.contains("<key>CodexPlusUnifiedApp</key>"));
 }
 

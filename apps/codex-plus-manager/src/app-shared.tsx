@@ -105,7 +105,7 @@ export const defaultSettings: BackendSettings = {
   codexAppPasteFix: false,
   codexAppPromptArgs: true,
   codexAppSlashSkillsBar: true,
-  codexAppForceChineseLocale: false,
+  codexAppForceChineseLocale: "off",
   codexAppThreadIdBadge: false,
   codexAppConversationView: false,
   codexAppThreadScrollRestore: true,
@@ -128,6 +128,7 @@ export const defaultSettings: BackendSettings = {
   protocolProxyAutoRetryMaxAttempts: 5,
   protocolProxyAutoRetryAttemptsVersion: 1,
   protocolProxyAutoRetryIntervalSeconds: 2,
+  protocolProxyAutoRetryTotalWaitSeconds: 120,
   protocolProxyAutoRetryStatusCodes: [],
   protocolProxyAutoRetryMode: "streaming",
   protocolProxyAutoRetryCommitDelayMs: 1000,
@@ -137,6 +138,7 @@ export const defaultSettings: BackendSettings = {
   upstreamConnectTimeoutSecs: 5,
   upstreamStreamIdleTimeoutSecs: 300,
   codexAppCapacityAutoRetry: false,
+  codexAppQuotaAutoContinue: false,
   codexAppTurnRewind: false,
   codexAppStepwiseEnabled: false,
   codexAppAnswerOutlineEnabled: false,
@@ -163,6 +165,7 @@ export const defaultSettings: BackendSettings = {
   weixinConnectAccountId: "",
   weixinConnectAllowFrom: "",
   weixinConnectAllowOutboundAttachments: false,
+  weixinConnectOutboundScope: "workspace",
   weixinConnectRouteTag: "",
   weixinConnectWorkDir: "",
   weixinConnectModel: "",
@@ -719,13 +722,16 @@ export function healthItems(overview: OverviewResult | null): Array<{ title: str
   // 调试连接依赖 Codex 在运行：Codex 没启动时连不上是预期内的，显示为中性的「等待启动」而不是警告。
   const debuggerState = overview?.runtime_health?.debugger;
   const codexRunning = overview?.runtime_health?.codex_app?.status === "running";
-  // Codex 从 Dock / Finder 等外部启动时没带调试端口，增强脚本挂不上：提示原因，并给「重启并挂载」。
+  // Codex 从外部启动或自动更新换进程后没带调试端口，增强脚本挂不上：提示原因，并给「重启并挂载」。
+  const updatedHandover = overview?.latest_launch?.phase === "updated_handover";
   const debuggerHealth = overview?.runtime_health?.codex_unattached
     ? {
       title: t("调试连接状态"),
       status: "unattached",
       ok: false,
-      detail: t("Codex 不是经 Codex++ 启动的，增强脚本没有挂载；重启 Codex 即可挂载"),
+      detail: updatedHandover
+        ? t("Codex 自动更新后切换了新进程，增强脚本尚未挂载；重启 Codex 即可恢复")
+        : t("Codex 不是经 Codex++ 启动的，增强脚本没有挂载；重启 Codex 即可挂载"),
       icon: Bug,
       action: "restart" as const,
     }
@@ -849,6 +855,7 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
     codexAppDreamSkinImagePath: (settings.codexAppDreamSkinImagePath || "").trim(),
     codexAppStepwiseProtocol: normalizeStepwiseProtocol(settings.codexAppStepwiseProtocol),
     weixinConnectAllowOutboundAttachments: settings.weixinConnectAllowOutboundAttachments === true,
+    weixinConnectOutboundScope: settings.weixinConnectOutboundScope === "all" ? "all" : "workspace",
     codexAppStepwiseGenerationMode: normalizeStepwiseGenerationMode(settings.codexAppStepwiseGenerationMode),
     codexAppStepwiseMaxItems: clampNumber(settings.codexAppStepwiseMaxItems ?? 4, 0, 6),
     codexAppStepwiseMaxInputChars: clampNumber(settings.codexAppStepwiseMaxInputChars || 6000, 1000, 24000),

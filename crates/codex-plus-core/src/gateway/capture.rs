@@ -521,11 +521,13 @@ pub async fn replay_direct_to_provider(
         key: KeyRef {
             relay_id: prepared.id.clone(),
             key_id,
+            purpose: Default::default(),
             fingerprint: 0,
         },
         relay: prepared,
         upstream_model: model.clone(),
         window: None,
+        max_output_tokens: None,
         limits: KeyLimits::default(),
     };
     let request = GatewayRequest {

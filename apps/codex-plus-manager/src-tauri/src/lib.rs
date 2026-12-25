@@ -10,9 +10,11 @@ mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
+mod chatgpt_history_commands;
 mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
+mod skydive_commands;
 mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
@@ -21,6 +23,7 @@ mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
 mod extension_publish_commands;
+mod fingerprint_commands;
 mod gateway_commands;
 mod gateway_extras_commands;
 mod global_dictation;
@@ -29,6 +32,8 @@ mod lightweight;
 mod layout_snapshot;
 mod prompt_presets_commands;
 mod provider_lookup_commands;
+mod skydive;
+mod vscode_claude;
 mod remote_control_commands;
 mod remote_control_worker;
 mod request_inspect_commands;
@@ -38,6 +43,7 @@ mod session_retention;
 mod skill_backup_usage;
 mod skill_installer;
 mod tray_panel;
+mod window_theme;
 mod shutdown_watchdog;
 #[cfg(any(windows, test))]
 mod windows_crash_summary;
@@ -57,11 +63,16 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 const MAIN_WINDOW_URL: &str = "/index.html";
 
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
+static PENDING_CODEX_WINDOWS: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
+/// 防止启动期或轻量模式重建期间多次触发显示请求时并发拉起多个等待任务（#3909）。
+static SHOW_WHEN_READY_PENDING: AtomicBool = AtomicBool::new(false);
+static SHOW_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
+const TRAY_MENU_WINDOWS: &str = "tray_codex_windows";
 const TRAY_MENU_QUIT: &str = "tray_quit_app";
 const MANAGER_NAVIGATION_EVENT: &str = "manager-navigation-requested";
 /// 网页链接存下待确认的供应商导入 / 一键换肤后通知界面读取。
@@ -379,11 +390,16 @@ pub fn run() {
                 MAIN_WINDOW_URL
             };
             lightweight::install_ready_listener(app.handle());
-            build_main_window(app.handle(), url, !start_minimized)?;
+            // 先按隐藏创建主窗口，等前端加载完成（监听、主题底色同步与首帧绘制就绪）再显示：
+            // 直接可见地创建会先闪一帧未渲染的空白窗口（#3794、#3909）。等不到就绪时超时兜底显示。
+            build_main_window(app.handle(), url, false)?;
             if commands::dev_build()
                 && let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL)
             {
                 let _ = window.set_title(&dev_window_title("Codex++"));
+            }
+            if !start_minimized {
+                schedule_show_main_window_when_ready(app.handle(), false);
             }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
@@ -473,6 +489,7 @@ pub fn run() {
             commands::launch_codex_plus,
             commands::launch_codex_multi_instance,
             commands::list_codex_multi_instances,
+            commands::restore_codex_multi_instance,
             commands::stop_codex_multi_instance,
             commands::restart_codex_multi_instance,
             commands::list_codex_multi_instance_options,
@@ -481,6 +498,9 @@ pub fn run() {
             commands::set_full_access_lock,
             commands::restart_codex_plus,
             commands::stop_codex_plus,
+            chatgpt_history_commands::import_chatgpt_sidebar,
+            chatgpt_history_commands::import_chatgpt_export,
+            chatgpt_history_commands::save_chatgpt_index,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
             codex_wsl_sync_commands::codex_wsl_sync_request,
@@ -532,6 +552,24 @@ pub fn run() {
             cu_pip::cu_pip_activate,
             computer_use_commands::computer_use_custom_remove,
             computer_use_commands::computer_use_check,
+            skydive_commands::skydive_official_status,
+            skydive_commands::skydive_official_open,
+            skydive_commands::skydive_official_restart,
+            skydive_commands::skydive_providers,
+            skydive_commands::skydive_status,
+            skydive_commands::skydive_enable,
+            skydive_commands::skydive_disable,
+            skydive_commands::skydive_local_token,
+            skydive_commands::skydive_probe,
+            skydive_commands::skydive_hangup,
+            skydive_commands::skydive_bridge_status,
+            skydive_commands::skydive_bridge_diagnose,
+            skydive_commands::skydive_bridge_trust_ca,
+            skydive_commands::skydive_bridge_untrust_ca,
+            skydive_commands::skydive_bridge_install_route,
+            skydive_commands::skydive_bridge_uninstall_route,
+            skydive_commands::skydive_bridge_enable,
+            skydive_commands::skydive_bridge_disable,
             computer_use_commands::computer_use_open_app,
             computer_use_commands::computer_use_browser_extension_status,
             computer_use_commands::computer_use_open_extension_store,
@@ -547,6 +585,7 @@ pub fn run() {
             commands::save_settings,
             commands::save_imported_settings,
             commands::set_manager_agent_focus,
+            commands::set_active_tool,
             commands::list_tools,
             commands::test_vlm,
             provider_lookup_commands::fetch_provider_models,
@@ -562,7 +601,9 @@ pub fn run() {
             prompt_presets_commands::prompt_presets_request,
             request_inspect_commands::request_inspect_request,
             resource_import_commands::resource_import_request,
+            gateway_commands::gateway_request_policy_mode,
             gateway_commands::load_gateway,
+            gateway_commands::start_configured_helper,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,
             gateway_commands::disable_gateway_binding,
@@ -576,11 +617,13 @@ pub fn run() {
             gateway_commands::save_gateway_model_suffix,
             gateway_commands::save_gateway_local_login_discovery,
             gateway_commands::save_gateway_responses_websocket,
+            gateway_commands::sync_codex_websocket_config,
             gateway_commands::save_gateway_redaction,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,
             gateway_commands::save_gateway_auto_group_settings,
             gateway_commands::reorder_gateway_auto_group_members,
+            gateway_commands::sync_gateway_auto_groups_to_provider_order,
             gateway_commands::set_gateway_auto_group_enabled,
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,
@@ -589,10 +632,13 @@ pub fn run() {
             gateway_commands::load_gateway_port,
             gateway_commands::save_gateway_port,
             gateway_commands::save_gateway_subagent_model_policy,
+            gateway_commands::save_gateway_context_preset,
+            gateway_commands::save_gateway_subscription_reset_priority,
             gateway_commands::reset_gateway_key_health,
             gateway_commands::create_gateway_provider,
             gateway_commands::update_gateway_provider,
             gateway_commands::get_native_auth_state,
+            gateway_commands::repair_codex_login_metadata,
             gateway_commands::set_native_auth_account,
             gateway_commands::set_codex_login_identity,
             gateway_commands::add_gateway_provider_key,
@@ -606,6 +652,10 @@ pub fn run() {
             gateway_commands::cancel_gateway_provider_test,
             gateway_commands::probe_gateway_model_reasoning_levels,
             gateway_commands::cancel_gateway_model_reasoning_probe,
+            fingerprint_commands::get_fingerprint_bank_status,
+            fingerprint_commands::refresh_fingerprint_bank,
+            fingerprint_commands::run_gateway_model_fingerprint,
+            fingerprint_commands::cancel_gateway_model_fingerprint,
             gateway_commands::refresh_gateway_reset_credits,
             gateway_commands::consume_gateway_reset_card,
             gateway_commands::abandon_gateway_reset_operation,
@@ -667,6 +717,7 @@ pub fn run() {
             lightweight::set_lightweight_mode_enabled,
             lightweight::main_window_prepare,
             lightweight::main_window_release_when_hidden,
+            window_theme::sync_main_window_theme,
             commands::weixin_connect_qr_start,
             commands::weixin_connect_qr_status,
             commands::weixin_connect_catalog,
@@ -768,6 +819,9 @@ pub fn run() {
             commands::inspect_skill_repo,
             commands::delete_skill_repo,
             commands::open_external_url,
+            skydive::check_chatgpt_skydive,
+            skydive::open_chatgpt_skydive,
+            vscode_claude::launch_vscode_claude,
             commands::repair_shortcuts,
             commands::check_update,
             commands::skip_update_version,
@@ -780,6 +834,8 @@ pub fn run() {
             commands::set_watcher_start_codex_on_open,
             commands::load_relay_proxy,
             commands::load_relay_proxies,
+            commands::release_codex_model_catalog,
+            commands::ssh_provider_session,
             commands::set_relay_proxy,
             commands::load_relay_feature,
             commands::set_relay_feature,
@@ -874,8 +930,17 @@ pub fn run() {
                 if start_shutdown {
                     auto_takeover::stop_supervisor();
                     claude_auto_takeover::stop_supervisor();
+                    cu_pip::stop();
+                    computer_use_commands::stop_preview();
+                    commands::stop_weixin_connect_for_exit();
+                    gateway_commands::stop_model_watch();
+                    global_dictation::stop();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
+                        // 最先释放 Skydive 透明路由租约并恢复系统网络，避免被后续慢任务拖入 10s 强杀。
+                        tauri::async_runtime::block_on(
+                            codex_plus_core::gateway::skydive::shutdown(),
+                        );
                         session_retention::wait_for_mutations();
                         // 退出前先等待自有 CLI 任务清理，避免进程退出后遗留执行器。
                         tauri::async_runtime::block_on(
@@ -898,6 +963,9 @@ pub fn run() {
                         app.exit(0);
                     });
                 }
+            }
+            if matches!(event, tauri::RunEvent::Exit) {
+                codex_plus_core::gateway::skydive::disable();
             }
             #[cfg(target_os = "macos")]
             match event {
@@ -1043,10 +1111,30 @@ pub fn handle_dream_skin_url(url: &str) -> bool {
     }
 }
 
+fn tray_menu_items<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    show_label: &str,
+    windows_label: &str,
+    quit_label: &str,
+) -> tauri::Result<Menu<R>> {
+    let show = MenuItem::with_id(app, TRAY_MENU_SHOW, show_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, TRAY_MENU_QUIT, quit_label, true, None::<&str>)?;
+    if cfg!(windows) {
+        let windows = MenuItem::with_id(app, TRAY_MENU_WINDOWS, windows_label, true, None::<&str>)?;
+        Menu::with_items(app, &[&show, &windows, &quit])
+    } else {
+        Menu::with_items(app, &[&show, &quit])
+    }
+}
+
+fn show_codex_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    PENDING_CODEX_WINDOWS.store(true, Ordering::Release);
+    show_main_window(app);
+    let _ = app.emit(MANAGER_NAVIGATION_EVENT, ());
+}
+
 fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, TRAY_MENU_SHOW, "显示主窗口", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, TRAY_MENU_QUIT, "退出程序", true, None::<&str>)?;
-    let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let tray_menu = tray_menu_items(app.handle(), "显示主窗口", "Codex 窗口", "退出程序")?;
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&tray_menu)
@@ -1055,6 +1143,7 @@ fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
             TRAY_MENU_SHOW => {
                 show_main_window(app);
             }
+            TRAY_MENU_WINDOWS => show_codex_windows(app),
             TRAY_MENU_QUIT => {
                 record_shutdown_entry("app.tray_quit", shutdown_entry_snapshot(None));
                 APP_EXITING.store(true, Ordering::SeqCst);
@@ -1228,13 +1317,14 @@ mod tray_tests {
     }
 }
 
-/// 按 tauri.conf.json 里 main 窗口的配置创建主窗口（标题、尺寸、最小尺寸、图标），并挂上窗口事件。
+/// 按 tauri.conf.json 里 main 窗口的配置创建主窗口（标题、尺寸、最小尺寸、图标、主题底色），并挂上窗口事件。
 /// 启动时和轻量模式下按需重建（#2677）都走这里，保证重建后的窗口与首次启动一致。
 fn build_main_window<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     url: &str,
     visible: bool,
 ) -> tauri::Result<tauri::WebviewWindow<R>> {
+    let (theme_preference, initial_bg_color) = window_theme::initial_builder_theme_and_color();
     let mut main_window_builder = tauri::WebviewWindowBuilder::new(
         app,
         MAIN_WINDOW_LABEL,
@@ -1245,6 +1335,17 @@ fn build_main_window<R: tauri::Runtime>(
     .focused(visible)
     .inner_size(1180.0, 820.0)
     .min_inner_size(960.0, 720.0);
+    // 建窗前同步对齐原生窗口（HWND WM_ERASEBKGND）与 WebView（WebView2 DefaultBackgroundColor）底色（#3909）。
+    if let Some(color) = initial_bg_color {
+        main_window_builder = main_window_builder.background_color(color);
+    }
+    // Windows 上同步窗口级主题（DWM 标题栏明暗与 WebView2 PreferredColorScheme）；
+    // macOS 上 `theme` 是应用级外观且使用 Overlay 标题栏，不在这里覆写。
+    #[cfg(windows)]
+    {
+        main_window_builder =
+            main_window_builder.theme(window_theme::tauri_theme_preference(theme_preference));
+    }
     // macOS 去掉系统标题栏：红黄绿按钮浮在侧栏左上角（系统默认位置，中心约在顶部 14px），页面标题占据标题栏那一行。
     // 不用 traffic_light_position：实测首次显示时不生效，缩放后又可能跳回，按钮和标题会对不齐。
     // 前端据此给 <html> 加 mac-titlebar（见 mac-titlebar.ts），留出按钮位置并把标题行做成拖动区域。
@@ -1258,7 +1359,11 @@ fn build_main_window<R: tauri::Runtime>(
         main_window_builder = main_window_builder.icon(icon)?;
     }
     lightweight::mark_main_window_loading();
+    window_theme::reset_applied_color_cache();
     let main_window = main_window_builder.build()?;
+    window_theme::apply_after_build(&main_window, theme_preference, initial_bg_color);
+    #[cfg(windows)]
+    ensure_windows_clip_children(&main_window);
     register_main_window_events(main_window.clone());
     Ok(main_window)
 }
@@ -1295,20 +1400,29 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
     let close_event_window = event_window.clone();
     let close_event_app = event_window.app_handle().clone();
     let focus_event_window = event_window.clone();
+    let theme_event_window = event_window.clone();
 
     event_window.on_window_event(move |event| match event {
         WindowEvent::Focused(true) => {
             // 窗口被唤起（含外部实例直接 ShowWindow）：取消轻量模式尚未执行的销毁。
             lightweight::cancel_pending_release();
             // 外部实例通过 Win32 ShowWindow 唤起时，Tao 的 VISIBLE 标记可能仍为 false。
-            // 同步框架状态，否则后续 hide() 会被当作重复操作而跳过。
+            // 仅在框架仍认为窗口隐藏时补一次 show()，避免每次聚焦都触发冗余的样式同步。
             #[cfg(windows)]
-            let _ = focus_event_window.show();
+            if !focus_event_window.is_visible().unwrap_or(true) {
+                let _ = focus_event_window.show();
+                ensure_windows_clip_children(&focus_event_window);
+            }
             sync_webview_visibility(&focus_event_window, true);
             let _ = focus_event_window.emit(MANAGER_NAVIGATION_EVENT, ());
         }
+        WindowEvent::ThemeChanged(theme) => {
+            // 系统外观变化时，跟随系统模式下同步更新 HWND 与 WebView2 底色（#3909）。
+            window_theme::handle_system_theme_changed(&theme_event_window, *theme);
+        }
         WindowEvent::Destroyed => {
             lightweight::mark_main_window_loading();
+            window_theme::reset_applied_color_cache();
         }
         WindowEvent::CloseRequested { api, .. } => {
             if APP_EXITING.load(Ordering::SeqCst) {
@@ -1370,16 +1484,13 @@ pub(crate) fn sync_webview_visibility<R: tauri::Runtime>(
 fn update_tray_labels<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     show_label: String,
+    windows_label: String,
     quit_label: String,
     window_title: String,
 ) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let show_item = MenuItem::with_id(&app, TRAY_MENU_SHOW, &show_label, true, None::<&str>);
-        let quit_item = MenuItem::with_id(&app, TRAY_MENU_QUIT, &quit_label, true, None::<&str>);
-        if let (Ok(show), Ok(quit)) = (show_item, quit_item) {
-            if let Ok(menu) = Menu::with_items(&app, &[&show, &quit]) {
-                let _ = tray.set_menu(Some(menu));
-            }
+        if let Ok(menu) = tray_menu_items(&app, &show_label, &windows_label, &quit_label) {
+            let _ = tray.set_menu(Some(menu));
         }
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
@@ -1407,8 +1518,73 @@ pub(crate) fn request_app_exit<R: tauri::Runtime>(app_handle: &tauri::AppHandle<
     app_handle.exit(0);
 }
 
+#[cfg(windows)]
+fn ensure_windows_clip_children<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    // tao 在每次变更 WindowFlags（如 show / maximize）时会用 SetWindowLongW 覆写 GWL_STYLE，
+    // 这里在显示/最大化完成后补回 WS_CLIPCHILDREN，防止最大化时父窗口 WM_ERASEBKGND 盖住 WebView2（#3909）。
+    if let Ok(hwnd) = window.hwnd() {
+        codex_plus_core::windows_ensure_window_clip_children(hwnd.0 as isize);
+    }
+}
+
+/// 立即把已存在的主窗口展示并聚焦。必须在主线程调用。
+fn reveal_main_window_now<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    window: tauri::WebviewWindow<R>,
+    restore_maximized: bool,
+) {
+    if APP_EXITING.load(Ordering::SeqCst) {
+        return;
+    }
+    set_manager_activation_policy(app_handle, true);
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    // 先保证底层 WebView 可见再展示顶层窗口（#3623、#3909）。
+    sync_webview_visibility(&window, true);
+    let _ = window.show();
+    if restore_maximized {
+        let _ = window.maximize();
+    }
+    #[cfg(windows)]
+    ensure_windows_clip_children(&window);
+    let _ = window.set_focus();
+}
+
+/// 等主窗口前端就绪（含 20 秒兜底超时）后回到主线程显示窗口；同一加载周期内去重。
+fn schedule_show_main_window_when_ready<R: tauri::Runtime>(
+    app_handle: &tauri::AppHandle<R>,
+    restore_maximized: bool,
+) {
+    if restore_maximized {
+        SHOW_RESTORE_MAXIMIZED.store(true, Ordering::SeqCst);
+    }
+    if SHOW_WHEN_READY_PENDING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let startup_app = app_handle.clone();
+    let ready_app = startup_app.clone();
+    tauri::async_runtime::spawn(async move {
+        lightweight::main_window_wait_ready().await;
+        let _ = startup_app.run_on_main_thread(move || {
+            SHOW_WHEN_READY_PENDING.store(false, Ordering::SeqCst);
+            let maximize = SHOW_RESTORE_MAXIMIZED.swap(false, Ordering::SeqCst);
+            if APP_EXITING.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(window) = ready_app.get_webview_window(MAIN_WINDOW_LABEL) {
+                reveal_main_window_now(&ready_app, window, maximize);
+            }
+        });
+    });
+}
+
 /// 所有「打开主窗口」的入口（托盘、Dock、二次启动、导航请求、快捷面板）都走这里：
-/// 窗口在就显示并聚焦，轻量模式下已销毁就按原配置重建再显示（#2677）。必须在主线程调用。
+/// 窗口在且前端已就绪就立即显示并聚焦；刚在轻量模式下重建或仍在加载首帧时，先等前端就绪后再显示（#2677、#3909）。
+/// 必须在主线程调用。
 fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     lightweight::cancel_pending_release();
     // 打开主窗口时顺手收起快捷面板（开着才会真的收起）。
@@ -1416,14 +1592,13 @@ fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     let Some((window, created)) = ensure_main_window(app_handle) else {
         return;
     };
-    set_manager_activation_policy(app_handle, true);
-    let _ = window.unminimize();
-    sync_webview_visibility(&window, true);
-    let _ = window.show();
-    if created && lightweight::was_maximized() {
-        let _ = window.maximize();
+    let restore_maximized = created && lightweight::was_maximized();
+    if lightweight::should_wait_for_ready_before_show(created, lightweight::is_main_window_ready())
+    {
+        schedule_show_main_window_when_ready(app_handle, restore_maximized);
+        return;
     }
-    let _ = window.set_focus();
+    reveal_main_window_now(app_handle, window, restore_maximized);
 }
 
 #[cfg(target_os = "macos")]
@@ -1548,7 +1723,12 @@ fn install_panic_logger() {
     }));
 }
 
-fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPortGuard> {
+struct SingleInstanceGuard {
+    _port_guard: Option<codex_plus_core::ports::LoopbackPortGuard>,
+    _fallback_lock_file: Option<std::fs::File>,
+}
+
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
     match codex_plus_core::ports::acquire_resilient_loopback_port_guard(
         codex_plus_core::ports::manager_guard_port(),
     ) {
@@ -1562,7 +1742,10 @@ fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPor
                     }),
                 );
             }
-            Some(guard)
+            Some(SingleInstanceGuard {
+                _port_guard: Some(guard),
+                _fallback_lock_file: None,
+            })
         }
         Err(error)
             if matches!(
@@ -1587,14 +1770,65 @@ fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPor
                     "error": error.to_string()
                 }),
             );
-            match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(listener) => Some(codex_plus_core::ports::LoopbackPortGuard::listener(
-                    listener,
-                )),
+            // 禁止退化到无互斥约束的随机端口 `127.0.0.1:0`；改用状态目录内的 OS 排他文件锁守住单实例语义。
+            let state_dir = codex_plus_core::paths::default_app_state_dir();
+            if let Err(dir_error) = std::fs::create_dir_all(&state_dir) {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "manager.guard_fallback_failed",
+                    serde_json::json!({
+                        "error": dir_error.to_string()
+                    }),
+                );
+                return None;
+            }
+            let lock_path = state_dir.join("manager-instance.lock");
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
                 Err(fallback_error) => {
                     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                         "manager.guard_fallback_failed",
                         serde_json::json!({
+                            "lock_path": lock_path,
+                            "error": fallback_error.to_string()
+                        }),
+                    );
+                    return None;
+                }
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "manager.guard_file_lock_fallback",
+                        serde_json::json!({
+                            "lock_path": lock_path
+                        }),
+                    );
+                    Some(SingleInstanceGuard {
+                        _port_guard: None,
+                        _fallback_lock_file: Some(file),
+                    })
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "manager.already_running",
+                        serde_json::json!({
+                            "lock_path": lock_path
+                        }),
+                    );
+                    focus_existing_manager_window();
+                    None
+                }
+                Err(std::fs::TryLockError::Error(fallback_error)) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "manager.guard_fallback_failed",
+                        serde_json::json!({
+                            "lock_path": lock_path,
                             "error": fallback_error.to_string()
                         }),
                     );

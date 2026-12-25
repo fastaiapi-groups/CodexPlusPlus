@@ -86,7 +86,12 @@ pub fn resolve_active_model(
         return Ok(None);
     }
     let Some(aggregate) = active_model_aggregation(settings) else {
-        if is_aggregate_model(catalog_model) {
+        // 托管网关发布的供应商限定名也可能长得像旧聚合 ID（如 #3832 的
+        // cpx-route-…/model）。仅让当前目录中的完整 ID 原样进入网关。
+        if is_aggregate_model(catalog_model)
+            && !(settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                && crate::model_catalog::active_published_model_ids(settings).contains(catalog_model))
+        {
             anyhow::bail!("聚合模型不存在、已被移除或按模型聚合未开启：{catalog_model}");
         }
         return Ok(None);
@@ -700,7 +705,10 @@ pub fn build_catalog_json(
                 let raw = model["display_name"].as_str().unwrap_or(&upstream).to_string();
                 strip_member_model_prefix(&relay.id, &raw)
             };
-            model["slug"] = if is_default_member {
+            // 默认成员一般发布裸名；若上游模型 ID 本身命中 `is_aggregate_model`（`cpx-*/...`），
+            // 发布裸名会在路由阶段被按前缀归因到别家或报错，因此仍须加本成员前缀以防劫持。
+            let publish_bare = is_default_member && !is_aggregate_model(&upstream);
+            model["slug"] = if publish_bare {
                 json!(upstream)
             } else {
                 json!(aggregate_model_id(&relay.id, &upstream))
@@ -725,7 +733,11 @@ pub fn build_catalog_json(
             } else if let Some(model) = model.as_object_mut() {
                 model.remove("codex_plus_default");
             }
-            model["comp_hash"] = json!("codex-plus-aggregate");
+            model["comp_hash"] = if model["tool_mode"] == "code_mode_only" {
+                json!("codex-plus-aggregate-code-mode")
+            } else {
+                json!("codex-plus-aggregate")
+            };
             // 聚合会切换上游；经典子代理任务使用明文，避免跨成员解密失败。
             model["multi_agent_version"] = json!("v1");
             model["use_responses_lite"] = json!(false);
@@ -798,7 +810,11 @@ fn append_hidden_memory_catalog_entries(
         entry["slug"] = json!(slug);
         entry["display_name"] = json!(format!("{upstream}（{}）", relay.name));
         entry["description"] = json!(format!("{upstream} · {}", relay.name));
-        entry["comp_hash"] = json!("codex-plus-aggregate");
+        entry["comp_hash"] = if entry["tool_mode"] == "code_mode_only" {
+            json!("codex-plus-aggregate-code-mode")
+        } else {
+            json!("codex-plus-aggregate")
+        };
         entry["multi_agent_version"] = json!("v1");
         entry["use_responses_lite"] = json!(false);
         entry["visibility"] = json!("hide");
@@ -807,13 +823,28 @@ fn append_hidden_memory_catalog_entries(
     }
 }
 
-/// apply 流程只拿到活动 RelayProfile；从持久化 settings 取出成员引用，
-/// 旧的直接 apply 调用若没有开启该开关则返回 None，保持原有目录行为。
+/// apply 流程只拿到活动 RelayProfile；优先使用调用方传入的内存设置，
+/// 仅在未传入时回落读取持久化 settings。旧的直接 apply 调用若没有开启该开关则返回 None，
+/// 保持原有目录行为。
 pub fn build_catalog_for_profile(profile: &RelayProfile) -> anyhow::Result<Option<String>> {
+    build_catalog_for_profile_with_settings(profile, None)
+}
+
+pub fn build_catalog_for_profile_with_settings(
+    profile: &RelayProfile,
+    settings: Option<&BackendSettings>,
+) -> anyhow::Result<Option<String>> {
     if profile.relay_mode != RelayMode::Aggregate {
         return Ok(None);
     }
-    let settings = SettingsStore::default().load()?;
+    let loaded;
+    let settings = match settings {
+        Some(settings) => settings,
+        None => {
+            loaded = SettingsStore::default().load()?;
+            &loaded
+        }
+    };
     let Some(aggregate) = settings
         .aggregate_relay_profiles
         .iter()
@@ -821,7 +852,7 @@ pub fn build_catalog_for_profile(profile: &RelayProfile) -> anyhow::Result<Optio
     else {
         return Ok(None);
     };
-    Ok(Some(build_catalog_json(&settings, aggregate)?))
+    Ok(Some(build_catalog_json(settings, aggregate)?))
 }
 
 fn aggregate_publication_key(id: &str) -> String {
@@ -919,6 +950,8 @@ pub fn recover_pending_catalog_refresh(store: &SettingsStore, home: &Path) -> an
         {
             return Ok(false);
         }
+        // 锁序：外层已持有 settings.json.lock，这里再获取 config.toml 跨进程写锁。
+        let _config_guard = crate::relay_config::native_auth_write_guard(home)?;
         let config_path = home.join("config.toml");
         let config = std::fs::read_to_string(&config_path)?;
         let already_published = config_catalog_pointer(&config)
@@ -1011,6 +1044,8 @@ fn save_with_catalog_publisher(
     let result = store.save_with_prepared_commit(
         next,
         |revision| {
+            // 锁序：settings.json.lock（外层） -> config.toml 跨进程写锁（内层）。
+            let _config_guard = crate::relay_config::native_auth_write_guard(home)?;
             if std::fs::read_to_string(&config_path)? != config {
                 anyhow::bail!("实时配置已变更，未准备目录发布");
             }
@@ -1027,6 +1062,8 @@ fn save_with_catalog_publisher(
         |revision| {
             anyhow::ensure!(store.revision()? == revision, "目录发布前设置已被外部修改");
             write_journal("settings_committed", revision)?;
+            // 锁序：settings.json.lock（外层） -> config.toml 跨进程写锁（内层）。
+            let _config_guard = crate::relay_config::native_auth_write_guard(home)?;
             if std::fs::read_to_string(&config_path)? != config {
                 anyhow::bail!("实时配置已被其他操作修改，未发布目录指针");
             }
@@ -1155,7 +1192,7 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     let catalog_json = build_model_catalog_json_with_capabilities(
         &entries,
         fallback,
-        None,
+        |_| None,
         Some(false),
         false,
         provider_multi_agent,
@@ -1190,6 +1227,13 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     // 放在元数据覆盖之后，已保存的整份元数据不能把它重新打开。
     let catalog_json = if crate::relay_config::upstream_rejects_tool_search(profile) {
         crate::relay_config::disable_search_tool_in_catalog(&catalog_json)?
+    } else {
+        catalog_json
+    };
+    // 成员开启「移除 Responses 图片 detail 字段」时同样在目录里关闭 supports_image_detail_original，
+    // 让网关单供应商与多成员能力交集同步生效（#3878）。
+    let catalog_json = if profile.strips_responses_image_detail() {
+        crate::relay_config::disable_image_detail_original_in_catalog(&catalog_json)?
     } else {
         catalog_json
     };
@@ -2057,5 +2101,68 @@ mod tests {
         let warning = subagent_conflict_warning(temp.path(), &settings).unwrap();
         assert!(warning.contains("v1"), "{warning}");
         assert!(warning.contains("multi_agent_v2"), "{warning}");
+    }
+
+    #[test]
+    fn build_catalog_for_profile_with_settings_ignores_default_disk_settings() {
+        let mut in_memory = settings();
+        in_memory.relay_profiles[0].model = "in-memory-exclusive-model".to_string();
+        in_memory.relay_profiles[0].model_list = "in-memory-second-model".to_string();
+        let aggregate_profile = in_memory
+            .relay_profiles
+            .iter()
+            .find(|profile| profile.id == "agg")
+            .unwrap()
+            .clone();
+
+        // 即使默认磁盘设置里根本没有该聚合配置，传入内存 settings 也能直接产出对应目录。
+        let catalog_text = build_catalog_for_profile_with_settings(&aggregate_profile, Some(&in_memory))
+            .unwrap()
+            .expect("传入内存 settings 时应生成聚合目录");
+        let catalog: Value = serde_json::from_str(&catalog_text).unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|model| model["slug"].as_str())
+            .collect();
+        assert!(slugs.contains(&"cpx-deepseek/in-memory-exclusive-model"), "{slugs:?}");
+        assert!(slugs.contains(&"cpx-deepseek/in-memory-second-model"), "{slugs:?}");
+    }
+
+    #[test]
+    fn save_with_active_catalog_refresh_waits_for_config_write_guard() {
+        let (_temp, store, home) = publication_fixture();
+        let mut next = store.load().unwrap();
+        next.relay_profiles[0]
+            .model_list
+            .push_str("\nlocked-refresh-model");
+
+        let guard = crate::relay_config::native_auth_write_guard(&home).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let home_for_worker = home.clone();
+        let worker = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let result = save_with_active_catalog_refresh(&store, &home_for_worker, &next);
+            done_tx.send(result.is_ok()).unwrap();
+        });
+
+        started_rx.recv().unwrap();
+        // 持有 config.toml 写锁期间，发布应阻塞等待而不是并发改写 config.toml。
+        assert!(done_rx.recv_timeout(std::time::Duration::from_millis(80)).is_err());
+        drop(guard);
+        assert!(done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        worker.join().unwrap();
+
+        let config = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let published = owned_catalog_path(
+            &home,
+            "agg",
+            &config_catalog_pointer(&config).unwrap(),
+        )
+        .unwrap();
+        let catalog = std::fs::read_to_string(published).unwrap();
+        assert!(catalog.contains("locked-refresh-model"), "{catalog}");
     }
 }

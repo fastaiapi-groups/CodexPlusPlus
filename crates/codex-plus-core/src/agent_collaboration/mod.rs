@@ -137,29 +137,38 @@ fn is_default_max_runtime_minutes(value: &u32) -> bool {
     *value == DEFAULT_MAX_RUNTIME_MINUTES
 }
 
+// 同一份白名单供新配置、旧库升级、任务校验和 MCP 参数声明使用。
+const BUILTIN_AGENTS: [(&str, &str); 6] = [
+    ("codex", "Codex"),
+    ("deepseek", "DeepSeek Harness"),
+    ("claude", "Claude Code"),
+    ("antigravity", "Google Antigravity"),
+    ("workbuddy", "WorkBuddy Code"),
+    ("trae", "TRAE CLI"),
+];
+
+fn supported_agent(id: &str) -> bool {
+    BUILTIN_AGENTS.iter().any(|(known, _)| *known == id)
+}
+
 impl Default for CollaborationConfig {
     fn default() -> Self {
         Self {
             enabled: false,
             default_agent_id: default_agent_id(),
             role_agents: BTreeMap::new(),
-            agents: [
-                ("codex", "Codex"),
-                ("deepseek", "DeepSeek Harness"),
-                ("claude", "Claude Code"),
-                ("antigravity", "Google Antigravity"),
-            ]
-            .into_iter()
-            .map(|(id, name)| AgentConfig {
-                id: id.to_string(),
-                name: name.to_string(),
-                executable: String::new(),
-                enabled: false,
-                model: String::new(),
-                reuse_saved_auth: false,
-                max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
-            })
-            .collect(),
+            agents: BUILTIN_AGENTS
+                .into_iter()
+                .map(|(id, name)| AgentConfig {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    executable: String::new(),
+                    enabled: false,
+                    model: String::new(),
+                    reuse_saved_auth: false,
+                    max_concurrent_tasks: DEFAULT_MAX_CONCURRENT_TASKS,
+                })
+                .collect(),
             max_runtime_minutes: DEFAULT_MAX_RUNTIME_MINUTES,
         }
     }
@@ -210,6 +219,9 @@ pub struct TaskRecord {
     /// 与 role、agent_id 一起记录创建任务时实际命中的映射，后续改配置不改派。
     #[serde(default, skip_serializing_if = "is_false")]
     pub role_mapped: bool,
+    /// 仅 ask_model 使用。按次记录目标 CLI 的模型，要求单独人工确认，不复用普通任务的授权。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<String>,
     #[serde(default)]
@@ -228,6 +240,15 @@ struct State {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     queue_owners: BTreeMap<String, String>,
+    /// 运行中任务的监督进程：任务 id → 持有者 id（见 [`queue_owner`]），仅在实际启动 CLI 监督后登记。
+    /// 电脑睡眠导致心跳暂停超过租约时，只要监督进程仍存活就不把运行中的任务误判为失联。
+    /// 旧版本读取时忽略此字段，回退不受影响。
+    #[serde(
+        default,
+        rename = "runningOwners",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    running_owners: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -258,6 +279,22 @@ enum AgentSelection {
     Explicit,
     Delegate,
     RolePreview,
+    ModelQuestion(String),
+}
+
+fn validate_cli_model(agent: &str, model: &str) -> anyhow::Result<()> {
+    if !matches!(agent, "workbuddy" | "trae") {
+        bail!("单次模型问答仅支持 WorkBuddy Code 和 TRAE CLI");
+    }
+    // 作为单个 --model 值传入；Windows 上 CLI 也可能由 .cmd 启动。
+    if model.len() > 128
+        || model.trim() != model
+        || !model.starts_with(char::is_alphanumeric)
+        || !model.chars().all(|ch| ch.is_alphanumeric() || " _-.:/+@".contains(ch))
+    {
+        bail!("请提供有效的目标 CLI 模型 ID（最多 128 字节）");
+    }
+    Ok(())
 }
 
 impl Store {
@@ -298,6 +335,13 @@ impl Store {
         drop(options.open(&self.path).context("无法打开协作记录")?);
         let connection = Connection::open(&self.path).context("无法连接协作数据库")?;
         connection.busy_timeout(Duration::from_secs(10))?;
+        // 启用 WAL 模式允许并发读写；已在 WAL 模式时跳过 pragma 写入，避免只读路径争用写锁。
+        let journal_mode: String = connection
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap_or_default();
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            let _ = connection.pragma_update(None, "journal_mode", "WAL");
+        }
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS collaboration_state (
                  id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -350,6 +394,15 @@ impl Store {
         let mut state = parse_state(payload.as_deref())?;
         expire_abandoned_tasks(&self.owners_dir(), &mut state);
         Ok(state)
+    }
+
+    /// 只读查询：不开启 IMMEDIATE 写事务、不竞争全局写锁，适用于纯读路径。
+    fn with_state_readonly<T>(
+        &self,
+        read: impl FnOnce(&State) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let state = self.read_state()?;
+        read(&state)
     }
 
     /// 拓展可见的本地只读快照：仅输出白名单字段，不检查 CLI、不刷新租约或过期状态。
@@ -439,7 +492,7 @@ impl Store {
     }
 
     pub fn config(&self) -> anyhow::Result<CollaborationConfig> {
-        self.with_state(|state| Ok(state.config.clone()))
+        self.with_state_readonly(|state| Ok(state.config.clone()))
     }
 
     pub fn save_config(&self, config: CollaborationConfig) -> anyhow::Result<CollaborationConfig> {
@@ -467,7 +520,7 @@ impl Store {
     }
 
     pub fn snapshot(&self) -> anyhow::Result<Value> {
-        self.with_state(|state| {
+        self.with_state_readonly(|state| {
             let availability: Vec<Value> = state
                 .config
                 .agents
@@ -511,6 +564,27 @@ impl Store {
         self.submit_inner(request, AgentSelection::RolePreview)
     }
 
+    fn submit_model_question(
+        &self,
+        agent_id: String,
+        model: String,
+        prompt: String,
+    ) -> anyhow::Result<TaskRecord> {
+        validate_cli_model(&agent_id, &model)?;
+        self.submit_inner(
+            TaskRequest {
+                agent_id,
+                prompt,
+                cwd: String::new(),
+                continue_task_id: None,
+                role: None,
+                model_group: None,
+                requires_approval: true,
+            },
+            AgentSelection::ModelQuestion(model),
+        )
+    }
+
     fn submit_inner(
         &self,
         mut request: TaskRequest,
@@ -522,15 +596,20 @@ impl Store {
         {
             bail!("任务内容不能为空，且不能超过 64 KiB 或包含空字符");
         }
-        let path = Path::new(&request.cwd);
-        if !path.is_absolute() || !path.is_dir() {
-            bail!("工作目录必须是已存在的绝对目录");
-        }
-        let cwd = std::fs::canonicalize(path).context("无法确认任务工作目录")?;
-        let cwd = cwd
-            .to_str()
-            .context("工作目录必须是有效 UTF-8 路径")?
-            .to_string();
+        let cwd = if matches!(selection, AgentSelection::ModelQuestion(_)) {
+            // 请求中不接受工作区。批准后由执行器为本次问答准备空目录。
+            String::new()
+        } else {
+            let path = Path::new(&request.cwd);
+            if !path.is_absolute() || !path.is_dir() {
+                bail!("工作目录必须是已存在的绝对目录");
+            }
+            std::fs::canonicalize(path)
+                .context("无法确认任务工作目录")?
+                .to_str()
+                .context("工作目录必须是有效 UTF-8 路径")?
+                .to_string()
+        };
         let role = request
             .role
             .unwrap_or_else(|| infer_role(&request.prompt));
@@ -541,8 +620,8 @@ impl Store {
             // 推断角色仍可用于模型组，但不能据此更换执行器。选择与入队共用配置快照。
             let routes = &state.config.role_agents;
             let mapped = request.role.and_then(|role| routes.get(role.as_str()));
-            let role_mapped = match selection {
-                AgentSelection::Explicit => false,
+            let role_mapped = match &selection {
+                AgentSelection::Explicit | AgentSelection::ModelQuestion(_) => false,
                 AgentSelection::Delegate => {
                     if request.role.is_none() && !routes.is_empty() {
                         bail!("已配置角色执行器，请明确指定 role 或 agentId");
@@ -558,11 +637,8 @@ impl Store {
                 }
             };
             let requires_approval = role_mapped || request.requires_approval;
-            if !matches!(
-                request.agent_id.as_str(),
-                "codex" | "deepseek" | "claude" | "antigravity"
-            ) {
-                bail!("不支持的 agent；仅支持 codex、deepseek、claude、antigravity");
+            if !supported_agent(&request.agent_id) {
+                bail!("不支持的 agent 配置");
             }
             let agent = state
                 .config
@@ -646,8 +722,12 @@ impl Store {
                 } else {
                     queue_progress(ahead)
                 },
-                role: Some(role),
+                role: (!matches!(selection, AgentSelection::ModelQuestion(_))).then_some(role),
                 role_mapped,
+                cli_model: match selection {
+                    AgentSelection::ModelQuestion(model) => Some(model),
+                    _ => None,
+                },
                 model_group,
                 requires_approval,
             };
@@ -657,14 +737,38 @@ impl Store {
     }
 
     pub fn task(&self, id: &str) -> anyhow::Result<TaskRecord> {
-        self.with_state(|state| Ok(find_task(state, id)?.clone()))
+        self.with_state_readonly(|state| {
+            Ok(state
+                .tasks
+                .iter()
+                .find(|task| task.id == id)
+                .context("找不到协作任务")?
+                .clone())
+        })
     }
 
     pub fn approve(&self, id: &str) -> anyhow::Result<TaskRecord> {
+        self.approve_checked(id, None)
+    }
+
+    /// 普通批准和旧版自动批准都不能启动按次指定模型的请求。
+    pub fn approve_model(&self, id: &str, agent: &str, model: &str) -> anyhow::Result<TaskRecord> {
+        validate_cli_model(agent, model)?;
+        self.approve_checked(id, Some((agent, model)))
+    }
+
+    fn approve_checked(
+        &self,
+        id: &str,
+        expected: Option<(&str, &str)>,
+    ) -> anyhow::Result<TaskRecord> {
         self.with_state(|state| {
             let task = find_task(state, id)?;
             if task.status != "awaiting_approval" {
                 bail!("只有等待批准的任务才能启动");
+            }
+            if task.cli_model.as_deref().map(|model| (task.agent_id.as_str(), model)) != expected {
+                bail!("请手动核对并确认本次模型问答的 Agent 和模型");
             }
             task.status = "queued".to_string();
             task.progress = "用户已批准，等待启动 CLI".to_string();
@@ -779,6 +883,9 @@ impl Store {
             .iter()
             .find(|task| task.id == id)
             .context("找不到协作任务")?;
+        if task.cli_model.is_some() {
+            return Ok(0);
+        }
         let same_agent_parallel = concurrency_limit(&state.config, &task.agent_id) > 1;
         Ok(state
             .tasks
@@ -820,7 +927,26 @@ impl Store {
             task.error = bounded_text(reason, 8192);
             task.progress = QUEUE_ABANDONED_PROGRESS.to_string();
             task.updated_at_ms = now_ms();
+            state.running_owners.remove(id);
             Ok(true)
+        })
+    }
+
+    /// 仅在真实启动 CLI 子进程并进入监督循环后登记运行持有者，避免睡眠期间把存活任务误判为失联。
+    pub(super) fn register_running_owner(&self, id: &str) -> anyhow::Result<()> {
+        let owners_dir = self.owners_dir();
+        let Some(owner) = queue_owner::acquire(&owners_dir) else {
+            return Ok(());
+        };
+        self.with_state(|state| {
+            if state
+                .tasks
+                .iter()
+                .any(|task| task.id == id && task.status == "running")
+            {
+                state.running_owners.insert(id.to_string(), owner);
+            }
+            Ok(())
         })
     }
 
@@ -872,7 +998,7 @@ impl Store {
                 } else {
                     bounded_text(error, 8192)
                 };
-                if !session_id.is_empty() {
+                if task.cli_model.is_none() && !session_id.is_empty() {
                     task.session_id = session_id.to_string();
                 }
                 task.updated_at_ms = now_ms();
@@ -883,7 +1009,9 @@ impl Store {
                 }
                 .to_string();
             }
-            Ok(task.clone())
+            let record = task.clone();
+            state.running_owners.remove(id);
+            Ok(record)
         })
     }
 
@@ -937,7 +1065,7 @@ impl Store {
     }
 
     pub fn worker_should_stop(&self, id: &str) -> anyhow::Result<bool> {
-        self.with_state(|state| {
+        self.with_state_readonly(|state| {
             let task = state
                 .tasks
                 .iter()
@@ -1047,20 +1175,11 @@ fn parse_state(payload: Option<&str>) -> anyhow::Result<State> {
             task.queued_at_ms = task.created_at_ms;
         }
     }
-    // 旧记录没有新适配器：补入默认关闭项，保留原有目标、模型和任务。
-    if !state
-        .config
-        .agents
-        .iter()
-        .any(|agent| agent.id == "antigravity")
-    {
-        state.config.agents.push(
-            CollaborationConfig::default()
-                .agents
-                .into_iter()
-                .find(|agent| agent.id == "antigravity")
-                .unwrap(),
-        );
+    // 旧记录补入默认关闭项，保留用户原有的顺序、目标、模型和任务。
+    for builtin in CollaborationConfig::default().agents {
+        if !state.config.agents.iter().any(|agent| agent.id == builtin.id) {
+            state.config.agents.push(builtin);
+        }
     }
     Ok(state)
 }
@@ -1085,11 +1204,8 @@ fn normalize_config(config: CollaborationConfig) -> anyhow::Result<Collaboration
     let mut normalized = CollaborationConfig::default();
     normalized.enabled = config.enabled;
     normalized.default_agent_id = config.default_agent_id.trim().to_string();
-    if !matches!(
-        normalized.default_agent_id.as_str(),
-        "codex" | "deepseek" | "claude" | "antigravity"
-    ) {
-        bail!("默认子 Agent 必须是 Codex、DeepSeek Harness、Claude Code 或 Google Antigravity");
+    if !supported_agent(&normalized.default_agent_id) {
+        bail!("默认子 Agent 必须是支持的协作执行器");
     }
     if !(1..=MAX_RUNTIME_MINUTES_LIMIT).contains(&config.max_runtime_minutes) {
         bail!("子 Agent 运行上限必须在 1 到 {MAX_RUNTIME_MINUTES_LIMIT} 分钟之间");
@@ -1260,13 +1376,19 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
     let State {
         tasks,
         queue_owners,
+        running_owners,
         ..
     } = state;
-    // 持有者记录只对仍在排队的任务有意义。
+    // 持有者记录只对仍在排队或运行中的任务有意义。
     queue_owners.retain(|id, _| {
         tasks
             .iter()
             .any(|task| task.id == *id && task.status == "queued")
+    });
+    running_owners.retain(|id, _| {
+        tasks
+            .iter()
+            .any(|task| task.id == *id && task.status == "running")
     });
     for task in tasks.iter_mut() {
         let lease = match task.status.as_str() {
@@ -1304,6 +1426,15 @@ fn expire_abandoned_tasks(owners_dir: &Path, state: &mut State) {
                 task.updated_at_ms = timestamp;
                 continue;
             }
+            if task.status == "running"
+                && running_owners
+                    .get(&task.id)
+                    .is_some_and(|owner| queue_owner::is_alive(owners_dir, owner))
+            {
+                // 电脑睡眠会导致心跳暂停超过租约；监督进程持有锁仍存活时保留运行态，待唤醒后继续续租。
+                continue;
+            }
+            running_owners.remove(&task.id);
             task.status = if task.cancel_requested {
                 "cancelled"
             } else {

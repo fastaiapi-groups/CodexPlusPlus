@@ -2,7 +2,7 @@
 
 初始盘点：2026-11-11，自有代码基线 `4ed1f862`。这是行为保护清单，不是「这些文件永远不能修改」的白名单。每次同步先检查新增自有提交并补齐，下面路径仅为当前入口；上游可重构路径，原有能力与数据兼容必须保留。
 
-最近同步目标：`695ce56d`（上游 v2.9.13 之后的 main）。冲突决策及验收状态见 [2026-12-16 同步记录](upstream-sync/2026-12-16-695ce56d.md)；上一轮见 [2026-11-11 同步记录](upstream-sync/2026-11-11-38033bf9.md)。不能将目标记录视为真实接口已全部验收。
+最近同步目标：`9598a2c5`（上游 v2.9.19 之后的 main）。冲突决策及验收状态见 [2026-12-25 同步记录](upstream-sync/2026-12-25-9598a2c5.md)；前两轮见 [2026-12-20 同步记录](upstream-sync/2026-12-20-eea63e03.md)、[2026-12-16 同步记录](upstream-sync/2026-12-16-695ce56d.md)。不能将目标记录视为真实接口已全部验收。
 
 上游在 2026-12 改写过全部历史（提交邮箱替换），旧同步点 `38033bf9` 等价于新历史的 `51c62d82`。下次同步以 `695ce56d` 为基线即可；若再遇到历史改写，先找等价提交，再用临时 graft 合并，提交后删除 replace 引用。
 
@@ -56,8 +56,8 @@
 
 ## 2026-12-16 起的维护点（上游 2.9 拆分 App.tsx 之后）
 
-- 路由与导航在 `routes.ts`：`navigationSections` 由上游分组经 `showAccountRoute` 过滤；`overview`、`apiGuide`、`feedback`、`manual` 是自有路由，侧栏头部入口在 `AppSidebar.tsx`。发行版隐藏 home、relay、relayEnvironment、requestLog、multiLaunch、computerUse、recommendations、agentCollaboration，工具只留 codex。
+- 路由与导航在 `routes.ts`：`navigationSections` 由上游分组经 `showAccountRoute` 过滤；`overview`、`apiGuide`、`feedback`、`manual` 是自有路由，侧栏 `daily` / `shared` 均经 `showAccountRoute` 过滤（`AppSidebar.tsx`），启动默认路由 `loadInitialRoute()` 在 `app-support.ts` 中返回 `"overview"`。发行版隐藏 home、relay、relayEnvironment、requestLog、multiLaunch、computerUse、recommendations、agentCollaboration，工具只留 codex。
 - 「切换供应商」在 `fastaiapi/ProviderSwitch.tsx`，由账号概览页渲染（上游已删除 Codex 概览页）。
-- 更新：上游的 Beta 通道、GitHub 镜像、SHA256SUMS 只有兼容接口（`update.rs` 末尾），设置页用 `false ?` 隐藏；不能把它们接回真实下载。
+- 更新：上游的 Beta 通道、GitHub 镜像、SHA256SUMS 只有兼容接口（`update.rs` 末尾），设置页用 `false ?` 隐藏；`use-updates.ts` 保留 `FastAiApi 官网更新检查` 提示；不能把它们接回真实下载。
 - 启动向导默认不自动弹出；使用模式问卷上游已删除。
-- asset 协议为媒体视频预览保留开启、范围为空；上游测试 `dream-skin.test.ts` 已按此改写。
+- asset 协议为媒体视频预览保留开启、范围为空，`tauri.conf.json` 的 CSP `media-src` 允许 `asset:` / `http://asset.localhost` / `https://asset.localhost`；上游测试 `dream-skin.test.ts` 已按此改写。

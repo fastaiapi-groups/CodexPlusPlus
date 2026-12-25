@@ -1168,7 +1168,22 @@ export function createShell() {
       let status = 'running'
       let stdout = ''
       let stderr = ''
-      const child = spawn(argv[0], argv.slice(1), { cwd: spec.workdir || process.cwd(), env: { ...process.env, ...(spec.env ?? {}) }, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true })
+      const child = spawn(argv[0], argv.slice(1), { cwd: spec.workdir || process.cwd(), env: { ...process.env, ...(spec.env ?? {}) }, stdio: ['pipe', 'pipe', 'pipe'], detached: !isWindows, windowsHide: true })
+      const terminateChild = (sig = 'SIGTERM') => {
+        if (!isWindows && typeof child.pid === 'number' && child.pid > 0) {
+          try {
+            process.kill(-child.pid, sig)
+            return true
+          } catch {
+            // 进程组已退出时回退到直接终止子进程
+          }
+        }
+        try {
+          return child.kill(sig)
+        } catch {
+          return false
+        }
+      }
       if (spec.stdin !== undefined) child.stdin.end(String(spec.stdin))
       else child.stdin.end()
       child.stdout.setEncoding('utf8').on('data', (chunk) => {
@@ -1179,10 +1194,18 @@ export function createShell() {
       })
       const timer = spec.onExpiry === 'none' ? undefined : setTimeout(() => {
         timedOut = true
-        child.kill()
+        terminateChild()
       }, spec.timeoutMs)
-      const abort = () => child.kill()
-      spec.signal?.addEventListener?.('abort', abort, { once: true })
+      const abort = () => terminateChild()
+      if (spec.signal?.aborted) {
+        terminateChild()
+      } else {
+        spec.signal?.addEventListener?.('abort', abort, { once: true })
+      }
+      const cleanup = () => {
+        clearTimeout(timer)
+        spec.signal?.removeEventListener?.('abort', abort)
+      }
       const execution = {
         get status() {
           return status
@@ -1192,7 +1215,7 @@ export function createShell() {
         done: undefined,
         observed: { stdout: '', stderr: '' },
         readOutput: () => ({ delta: stdout, lossy: stdout.length >= spec.stdoutMaxBytes }),
-        kill: () => child.kill(),
+        kill: (sig) => terminateChild(sig),
         async result() {
           await execution.done
           return {
@@ -1209,12 +1232,13 @@ export function createShell() {
       }
       execution.done = new Promise((resolve) => {
         child.on('error', (error) => {
+          cleanup()
           stderr += String(error?.message ?? error)
           status = 'completed'
           resolve()
         })
         child.on('close', (code, signal) => {
-          clearTimeout(timer)
+          cleanup()
           execution.exitCode = code
           execution.signal = signal
           status = signal ? 'killed' : 'completed'
@@ -1233,9 +1257,41 @@ export function createWeb() {
         throw new WebError(`抓取 ${url} 失败：${error?.message ?? error}`, 'WEB_FETCH_FAILED')
       })
       const type = response.headers.get('content-type') ?? ''
-      const content = await response.text()
       const limit = 512 * 1024
-      return { url: response.url, statusCode: response.status, body: { kind: type.includes('html') ? 'html' : 'text', content: content.slice(0, limit) }, truncated: content.length > limit }
+      let content = ''
+      let truncated = false
+      if (response.body && typeof response.body.getReader === 'function') {
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder('utf-8', { fatal: false })
+        let received = 0
+        try {
+          while (true) {
+            const { done, value } = await reader.read()
+            if (done) break
+            if (!value || value.byteLength === 0) continue
+            const remaining = limit - received
+            if (value.byteLength > remaining) {
+              if (remaining > 0) {
+                content += decoder.decode(value.subarray(0, remaining), { stream: true })
+                received += remaining
+              }
+              truncated = true
+              await reader.cancel().catch(() => {})
+              break
+            }
+            content += decoder.decode(value, { stream: true })
+            received += value.byteLength
+          }
+        } finally {
+          reader.releaseLock?.()
+        }
+        content += decoder.decode()
+      } else {
+        const full = await response.text()
+        truncated = full.length > limit
+        content = truncated ? full.slice(0, limit) : full
+      }
+      return { url: response.url, statusCode: response.status, body: { kind: type.includes('html') ? 'html' : 'text', content }, truncated }
     },
     async search() {
       throw new WebError('Codex++ 里没有联网搜索服务', 'WEB_PROVIDER_UNAVAILABLE')
@@ -1684,6 +1740,8 @@ export function createWebhookRuntime() {
 /** 跨进程共享的任务快照里最多带多少输出（尾部）。 */
 const JOB_SNAPSHOT_OUTPUT = 64 * 1024
 const JOB_POLL_MS = 300
+/** 还没结束的状态：「正在停止」也不算结束。 */
+const jobActive = (status) => status === 'running' || status === 'stopping'
 
 /** 进程是否还在（任务快照里记着跑它的进程）。 */
 function processAlive(pid) {
@@ -1737,13 +1795,13 @@ export function createJobs(emit, { dir } = {}) {
     }
     emit?.('jobs/change', [view(job)])
   }
-  /** 别的进程的任务快照；跑它的进程已经退出却还标着 running 的，按失败处理。 */
+  /** 别的进程的任务快照；跑它的进程已经退出却还没标结束的，按失败处理。 */
   const readSnapshot = (id) => {
     const path = snapshotPath(id)
     if (!path || !existsSync(path)) return undefined
     try {
       const snapshot = JSON.parse(readFileSync(path, 'utf8'))
-      if (snapshot?.view?.status === 'running' && snapshot.pid !== process.pid && !processAlive(snapshot.pid)) {
+      if (jobActive(snapshot?.view?.status) && snapshot.pid !== process.pid && !processAlive(snapshot.pid)) {
         snapshot.view = { ...snapshot.view, status: 'failed', detail: '跑这个任务的进程已经退出' }
       }
       return snapshot
@@ -1878,8 +1936,7 @@ export function createJobs(emit, { dir } = {}) {
       }
       for (;;) {
         const snapshot = readSnapshot(id) ?? found.snapshot
-        // stopping 仍在等待远端取消回调完成，不能作为最终状态提前返回。
-        if (!['running', 'stopping'].includes(snapshot.view.status) || Date.now() >= deadline || signal?.aborted) return snapshot.view
+        if (!jobActive(snapshot.view.status) || Date.now() >= deadline || signal?.aborted) return snapshot.view
         await new Promise((resolve) => setTimeout(resolve, Math.min(JOB_POLL_MS, Math.max(0, deadline - Date.now()))))
       }
     },

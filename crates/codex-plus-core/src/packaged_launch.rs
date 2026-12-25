@@ -63,16 +63,28 @@
 //!
 //! 以上任何一条都不要当成已验证；`cargo test` 只覆盖纯函数与 CDP 探测这两块。
 
+use std::ffi::OsString;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::paths::STATE_DIR_ENV;
 
 /// 包上下文 wrapper 的文件名（写在实例状态目录里）。
 pub const WRAPPER_FILE_NAME: &str = "packaged-launch.cmd";
+
+/// 无控制台包上下文启动 helper 的命令行开关（issue #3948）。
+///
+/// 由 `Invoke-CommandInDesktopPackage` 以 `Codex++` 自身 GUI 子系统二进制拉起，避免
+/// `cmd.exe` 在任务栏弹出黑框闪烁；进程读取 UTF-8 JSON 规格并拉起目标后立即退出。
+pub const PACKAGED_EXEC_FLAG: &str = "--codex-plus-packaged-exec";
+
+/// 包上下文 helper JSON 规格文件后缀：`packaged-launch-main.cmd` → `packaged-launch-main.exec.json`。
+const PACKAGED_EXEC_SPEC_SUFFIX: &str = "exec.json";
 
 /// `Invoke-CommandInDesktopPackage` 没有报回进程 PID 时的返回值。
 ///
@@ -126,14 +138,17 @@ fn push_env_scrub_lines(script: &mut String) {
 ///
 /// cmd 的环境变量名不分大小写，`NO_PROXY` 与 `no_proxy` 是同一个，设一次即可。`%` 写成
 /// `%%`；带双引号或换行的条目没法安全放进 `set "..."`，直接丢掉（正常的主机名 / 网段不会有）。
-fn push_no_proxy_line(script: &mut String, no_proxy: &str) {
-    let value = no_proxy
+fn sanitize_no_proxy_value(no_proxy: &str) -> String {
+    no_proxy
         .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty() && !entry.contains(['"', '\r', '\n', '\0']))
         .collect::<Vec<_>>()
         .join(",")
-        .replace('%', "%%");
+}
+
+fn push_no_proxy_line(script: &mut String, no_proxy: &str) {
+    let value = sanitize_no_proxy_value(no_proxy).replace('%', "%%");
     if !value.is_empty() {
         script.push_str(&format!("set \"NO_PROXY={value}\"\r\n"));
     }
@@ -374,6 +389,379 @@ fn build_wrapper_script_for_port_with_env(
     port: u16,
     extra_env: &[(&str, String)],
 ) -> anyhow::Result<String> {
+    build_wrapper_script_for_port_with_args_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        port,
+        &[],
+        extra_env,
+    )
+}
+
+fn is_wrapper_managed_flag(arg: &str) -> bool {
+    let trimmed = arg.trim();
+    trimmed.starts_with("--remote-debugging-port")
+        || trimmed.starts_with("--remote-allow-origins")
+        || trimmed.starts_with("--user-data-dir")
+}
+
+fn filtered_wrapper_extra_args(extra_args: &[String]) -> Vec<String> {
+    let mut forwarded = Vec::new();
+    let mut skip_next = false;
+    for arg in extra_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed == "--user-data-dir"
+            || trimmed == "--remote-debugging-port"
+            || trimmed == "--remote-allow-origins"
+        {
+            skip_next = true;
+            continue;
+        }
+        if is_wrapper_managed_flag(trimmed) {
+            continue;
+        }
+        forwarded.push(trimmed.to_string());
+    }
+    forwarded
+}
+
+/// 供 `--codex-plus-packaged-exec <spec.json>` 读取的包上下文启动规格（issue #3948）。
+///
+/// 只含路径、参数与非凭据启动环境变量，UTF-8 编码，彻底绕开 `cmd.exe` 控制台弹窗与
+/// OEM 代码页转码问题。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackagedExecSpec {
+    /// 要在 MSIX 包上下文中拉起的目标可执行文件（例如 `ChatGPT.exe`）。
+    pub executable: PathBuf,
+    /// 传给目标进程的命令行参数（原样直传，不经 `cmd.exe` 二次解析）。
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// 可选工作目录；不存在或无权限时忽略，不阻断启动（与 `.cmd` 的 `cd /d` 一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
+    /// 启动前从继承环境中清除的变量名（例如 [`SCRUBBED_CODEX_ENV_VARS`]）。
+    #[serde(default)]
+    pub scrub_env: Vec<String>,
+    /// 启动前设置的环境变量（包含 `NO_PROXY`、实例身份变量与 `extra_env`）。
+    #[serde(default)]
+    pub env: Vec<(String, String)>,
+    /// 可选诊断轨迹文件路径（如 `packaged-launch-main.trace.log`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_path: Option<PathBuf>,
+    /// 执行完毕后是否删除该规格文件。
+    #[serde(default)]
+    pub cleanup_spec: bool,
+}
+
+/// 给定 wrapper 路径对应的无控制台 helper 规格文件路径。
+pub fn packaged_exec_spec_path(wrapper_path: &Path) -> PathBuf {
+    wrapper_path.with_extension(PACKAGED_EXEC_SPEC_SUFFIX)
+}
+
+/// 判断给定路径是否是支持 `--codex-plus-packaged-exec` 的 Codex++ GUI 管理器二进制。
+///
+/// 单测二进制（`deps/codex_plus_core-<hash>.exe`）或非管理器可执行文件返回 `false`，
+/// 以便自动回退到 `cmd.exe` wrapper。
+pub fn is_packaged_exec_manager_executable(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let file_name = text.rsplit(['\\', '/']).next().unwrap_or("");
+    file_name.eq_ignore_ascii_case("codex-plus-plus.exe")
+        || file_name.eq_ignore_ascii_case("codexplusplus.exe")
+        || file_name.eq_ignore_ascii_case("codex++.exe")
+}
+
+/// 构造多开实例的包上下文 helper 启动规格（纯函数）。
+#[allow(clippy::too_many_arguments)]
+pub fn build_multi_instance_exec_spec(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    port: u16,
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> PackagedExecSpec {
+    let mut args = vec![
+        format!("--remote-debugging-port={port}"),
+        format!("--remote-allow-origins=http://127.0.0.1:{port}"),
+        format!("--user-data-dir={}", user_data_dir.to_string_lossy()),
+    ];
+    args.extend(filtered_wrapper_extra_args(extra_args));
+
+    let mut env = Vec::new();
+    for (key, value) in crate::proxy::codex_launch_no_proxy_env() {
+        let cleaned = sanitize_no_proxy_value(&value);
+        if !cleaned.is_empty() {
+            env.push((key.to_string(), cleaned));
+        }
+    }
+    for (key, value) in extra_env {
+        env.push(((*key).to_string(), value.clone()));
+    }
+    env.push((
+        "CODEX_HOME".to_string(),
+        codex_home.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "CODEX_SQLITE_HOME".to_string(),
+        sqlite_home.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        "CODEX_ELECTRON_USER_DATA_PATH".to_string(),
+        user_data_dir.to_string_lossy().into_owned(),
+    ));
+    env.push((
+        STATE_DIR_ENV.to_string(),
+        state_dir.to_string_lossy().into_owned(),
+    ));
+    env.push(("CODEX_PLUS_MULTI_INSTANCE".to_string(), "1".to_string()));
+
+    PackagedExecSpec {
+        executable: executable.to_path_buf(),
+        args,
+        cwd: executable
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+        scrub_env: SCRUBBED_CODEX_ENV_VARS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+        env,
+        trace_path: None,
+        cleanup_spec: true,
+    }
+}
+
+/// 构造主实例的包上下文 helper 启动规格（纯函数）。
+pub fn build_main_instance_exec_spec(
+    executable: &Path,
+    args: &[String],
+    extra_env: &[(&str, String)],
+    trace_path: Option<PathBuf>,
+) -> PackagedExecSpec {
+    let mut env = Vec::new();
+    for (key, value) in crate::proxy::codex_launch_no_proxy_env() {
+        let cleaned = sanitize_no_proxy_value(&value);
+        if !cleaned.is_empty() {
+            env.push((key.to_string(), cleaned));
+        }
+    }
+    for (key, value) in extra_env {
+        env.push(((*key).to_string(), value.clone()));
+    }
+    PackagedExecSpec {
+        executable: executable.to_path_buf(),
+        args: args.to_vec(),
+        cwd: executable
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+        scrub_env: SCRUBBED_CODEX_ENV_VARS
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+        env,
+        trace_path,
+        cleanup_spec: true,
+    }
+}
+
+/// 将包上下文 helper 规格以 UTF-8 JSON 落盘。
+pub fn write_packaged_exec_spec(spec_path: &Path, spec: &PackagedExecSpec) -> anyhow::Result<()> {
+    if let Some(parent) = spec_path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建包上下文启动规格目录失败：{}", parent.display()))?;
+    }
+    let json = serde_json::to_vec_pretty(spec).context("序列化包上下文启动规格失败")?;
+    std::fs::write(spec_path, json)
+        .with_context(|| format!("写入包上下文启动规格失败：{}", spec_path.display()))
+}
+
+/// 读取并校验 UTF-8 JSON 包上下文启动规格。
+pub fn read_packaged_exec_spec(spec_path: &Path) -> anyhow::Result<PackagedExecSpec> {
+    let bytes = std::fs::read(spec_path)
+        .with_context(|| format!("读取包上下文启动规格失败：{}", spec_path.display()))?;
+    let spec: PackagedExecSpec = serde_json::from_slice(&bytes)
+        .with_context(|| format!("解析包上下文启动规格失败：{}", spec_path.display()))?;
+    validate_packaged_exec_spec(&spec)?;
+    Ok(spec)
+}
+
+fn validate_packaged_exec_spec(spec: &PackagedExecSpec) -> anyhow::Result<()> {
+    let exe = spec.executable.to_string_lossy();
+    if exe.is_empty() || exe.contains('\0') {
+        bail!("包上下文启动规格缺少有效的可执行文件路径");
+    }
+    if spec.args.iter().any(|arg| arg.contains('\0')) {
+        bail!("包上下文启动规格的参数包含空字符");
+    }
+    for name in &spec.scrub_env {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            bail!("包上下文启动规格包含非法的待清除环境变量名：{name}");
+        }
+    }
+    for (key, value) in &spec.env {
+        if key.is_empty() || key.contains(['=', '\0']) {
+            bail!("包上下文启动规格包含非法的环境变量名：{key}");
+        }
+        if value.contains('\0') {
+            bail!("包上下文启动规格的环境变量 {key} 值包含空字符");
+        }
+    }
+    Ok(())
+}
+
+/// 按规格构造不带控制台窗口的目标启动 [`Command`]（可在任意平台单测）。
+pub fn build_packaged_exec_command(spec: &PackagedExecSpec, apply_cwd: bool) -> Command {
+    let mut command = Command::new(&spec.executable);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
+    }
+    command
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for name in &spec.scrub_env {
+        command.env_remove(name);
+    }
+    for (key, value) in &spec.env {
+        command.env(key, value);
+    }
+    if apply_cwd
+        && let Some(cwd) = spec.cwd.as_deref().filter(|dir| !dir.as_os_str().is_empty())
+        && cwd.is_dir()
+    {
+        command.current_dir(cwd);
+    }
+    command
+}
+
+fn packaged_exec_timestamp_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_millis())
+}
+
+fn write_packaged_exec_trace(trace_path: Option<&Path>, truncate: bool, message: &str) {
+    let Some(path) = trace_path else {
+        return;
+    };
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .append(!truncate)
+        .open(path);
+    if let Ok(mut file) = file {
+        let _ = writeln!(file, "[{}] {message}", packaged_exec_timestamp_ms());
+    }
+}
+
+/// 执行已解析的包上下文启动规格：写轨迹、清理并覆盖环境变量、无控制台拉起目标进程后立刻返回 PID。
+pub fn execute_packaged_exec_spec(spec: &PackagedExecSpec) -> anyhow::Result<u32> {
+    validate_packaged_exec_spec(spec)?;
+    let trace_path = spec.trace_path.as_deref();
+    write_packaged_exec_trace(trace_path, true, "wrapper started (packaged-exec)");
+
+    let want_cwd = spec
+        .cwd
+        .as_deref()
+        .is_some_and(|dir| !dir.as_os_str().is_empty() && dir.is_dir());
+    let spawned = match build_packaged_exec_command(spec, want_cwd).spawn() {
+        Ok(child) => Ok(child),
+        Err(_error) if want_cwd && spec.executable.is_file() => {
+            // 与 .cmd wrapper 的 `cd /d` 一致：切目录失败时退回默认工作目录再试一次。
+            build_packaged_exec_command(spec, false).spawn()
+        }
+        Err(error) => Err(error),
+    };
+
+    match spawned {
+        Ok(child) => {
+            let pid = child.id();
+            write_packaged_exec_trace(
+                trace_path,
+                false,
+                &format!("start errorlevel=0 pid={pid}"),
+            );
+            Ok(pid)
+        }
+        Err(error) => {
+            write_packaged_exec_trace(
+                trace_path,
+                false,
+                &format!("start error={error}"),
+            );
+            Err(error).with_context(|| {
+                format!(
+                    "包上下文 helper 启动目标失败：{}",
+                    spec.executable.display()
+                )
+            })
+        }
+    }
+}
+
+/// 从 JSON 文件加载并执行包上下文启动规格；若 `cleanup_spec` 为 true，则在读取后清理该文件。
+pub fn execute_packaged_exec_spec_file(spec_path: &Path) -> anyhow::Result<u32> {
+    let spec = read_packaged_exec_spec(spec_path)?;
+    let result = execute_packaged_exec_spec(&spec);
+    if spec.cleanup_spec {
+        let _ = std::fs::remove_file(spec_path);
+    }
+    result
+}
+
+/// 若本进程是以 `--codex-plus-packaged-exec <spec.json>` 启动的，则执行目标拉起并返回退出码；
+/// 否则返回 `None` 交由主程序继续正常初始化。
+pub fn run_packaged_exec_if_invoked() -> Option<i32> {
+    run_packaged_exec_from_args(std::env::args_os())
+}
+
+fn run_packaged_exec_from_args(args: impl IntoIterator<Item = OsString>) -> Option<i32> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if !args.get(1).is_some_and(|arg| arg == PACKAGED_EXEC_FLAG) {
+        return None;
+    }
+    if args.len() != 3 || args[2].is_empty() {
+        eprintln!("Codex++ 包上下文启动 helper 用法：{PACKAGED_EXEC_FLAG} <spec.json>");
+        return Some(1);
+    }
+    match execute_packaged_exec_spec_file(Path::new(&args[2])) {
+        Ok(_) => Some(0),
+        Err(error) => {
+            eprintln!("Codex++ 包上下文启动 helper 失败：{error:#}");
+            Some(1)
+        }
+    }
+}
+
+fn build_wrapper_script_for_port_with_args_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    port: u16,
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<String> {
     let state_dir_literal = batch_path_literal(state_dir)?;
     let executable_literal = batch_path_literal(executable)?;
     let codex_home_literal = batch_path_literal(codex_home)?;
@@ -384,6 +772,12 @@ fn build_wrapper_script_for_port_with_env(
         .filter(|dir| !dir.as_os_str().is_empty())
         .map(batch_path_literal)
         .transpose()?;
+    // 透传附加参数（例如虚拟账号自签证书白名单 `--ignore-certificate-errors-spki-list=...`），
+    // 跳过 wrapper 自己负责的调试端口与隔离目录参数，避免重复传入冲突值。
+    let forwarded_args = filtered_wrapper_extra_args(extra_args)
+        .iter()
+        .map(|arg| batch_argument_literal(arg))
+        .collect::<anyhow::Result<Vec<_>>>()?;
 
     let mut script = String::new();
     script.push_str("@echo off\r\n");
@@ -413,10 +807,16 @@ fn build_wrapper_script_for_port_with_env(
     }
     // `start` 的第一个参数是窗口标题，必须是空标题，否则含空格的 exe 路径会被当成标题。
     // `/b` 不新建控制台窗口；`start` 立即返回，cmd 退出后应用继续跑。
-    script.push_str(&format!(
+    let mut start_line = format!(
         "start \"\" /b \"{executable_literal}\" --remote-debugging-port={port} \
-         --remote-allow-origins=http://127.0.0.1:{port} --user-data-dir=\"{user_data_dir_literal}\"\r\n"
-    ));
+         --remote-allow-origins=http://127.0.0.1:{port} --user-data-dir=\"{user_data_dir_literal}\""
+    );
+    for arg in &forwarded_args {
+        start_line.push(' ');
+        start_line.push_str(arg);
+    }
+    start_line.push_str("\r\n");
+    script.push_str(&start_line);
     script.push_str("endlocal\r\n");
     Ok(script)
 }
@@ -491,6 +891,30 @@ pub fn prepare_wrapper_script_with_port_and_env(
     known_ports: &[u16],
     extra_env: &[(&str, String)],
 ) -> anyhow::Result<PreparedWrapper> {
+    prepare_wrapper_script_with_port_args_and_env(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
+        debug_port,
+        known_ports,
+        &[],
+        extra_env,
+    )
+}
+
+pub fn prepare_wrapper_script_with_port_args_and_env(
+    state_dir: &Path,
+    executable: &Path,
+    codex_home: &Path,
+    sqlite_home: &Path,
+    user_data_dir: &Path,
+    debug_port: u16,
+    known_ports: &[u16],
+    extra_args: &[String],
+    extra_env: &[(&str, String)],
+) -> anyhow::Result<PreparedWrapper> {
     // 新实例不能复用一个已经监听的 CDP；那可能属于另一实例。
     let debug_port = select_debug_port_with(
         debug_port,
@@ -500,19 +924,30 @@ pub fn prepare_wrapper_script_with_port_and_env(
         || crate::ports::find_available_loopback_port(),
     )
     .context("找不到可用的回环调试端口")?;
-    let script = build_wrapper_script_for_port_with_env(
+    let script = build_wrapper_script_for_port_with_args_and_env(
         state_dir,
         executable,
         codex_home,
         sqlite_home,
         user_data_dir,
         debug_port,
+        extra_args,
         extra_env,
     )?;
-    Ok(PreparedWrapper {
-        path: write_wrapper_script(state_dir, &script)?,
+    let path = write_wrapper_script(state_dir, &script)?;
+    // 同步写出无控制台 helper 规格文件，供 Windows 上经 GUI 主程序直接启动（issue #3948）。
+    let spec = build_multi_instance_exec_spec(
+        state_dir,
+        executable,
+        codex_home,
+        sqlite_home,
+        user_data_dir,
         debug_port,
-    })
+        extra_args,
+        extra_env,
+    );
+    write_packaged_exec_spec(&packaged_exec_spec_path(&path), &spec)?;
+    Ok(PreparedWrapper { path, debug_port })
 }
 
 /// 主实例包上下文 wrapper 的文件名（与多开的 [`WRAPPER_FILE_NAME`] 分开，互不覆盖）。
@@ -680,34 +1115,130 @@ pub fn classify_existing_codex_process(
     }
 }
 
+/// 虚拟账号（ChatGPT 兼容服务）证书公钥白名单启动参数前缀（与 `launcher.rs` 共用）。
+pub const CHATGPT_COMPAT_SPKI_ARG_PREFIX: &str = "--ignore-certificate-errors-spki-list=";
+
+/// 已有同包主进程挡住本次启动的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockingMainInstanceReason {
+    /// 没带本次调试端口（或带了别的端口）。
+    MissingDebugPort,
+    /// 虽带本次调试端口，但虚拟账号证书/启动环境参数与本次预期不一致（例如刚开启/关闭
+    /// 虚拟账号或证书已更新）；直接复用旧进程无法注入新的 `CODEX_CA_CERTIFICATE` /
+    /// `CODEX_API_BASE_URL` 与 SPKI 白名单（issue #3840）。
+    CompatArgsMismatch,
+}
+
+/// 已识别出的挡路主进程集合及其阻挡原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockingMainInstances {
+    pub process_ids: Vec<u32>,
+    pub reason: BlockingMainInstanceReason,
+}
+
+/// 从本次启动附加参数中提取预期的虚拟账号 SPKI 参数（若未启用虚拟账号则为 `None`）。
+pub fn expected_compat_spki_arg(launch_args: &[String]) -> Option<&str> {
+    launch_args
+        .iter()
+        .map(|arg| arg.trim_matches('"'))
+        .find(|arg| arg.starts_with(CHATGPT_COMPAT_SPKI_ARG_PREFIX))
+}
+
+/// 判断已有主进程的命令行是否与本次虚拟账号 SPKI 参数一致。
+pub fn command_line_matches_compat_spki(
+    command_line: &str,
+    expected_spki_arg: Option<&str>,
+) -> bool {
+    let actual = command_line
+        .split_whitespace()
+        .map(|token| token.trim_matches('"'))
+        .find(|token| token.starts_with(CHATGPT_COMPAT_SPKI_ARG_PREFIX));
+    actual == expected_spki_arg
+}
+
 /// 会挡住本次带调试端口启动的主实例进程 PID（纯逻辑，读命令行通过参数注入）。
 ///
-/// 只认「确定是没带本次端口的主进程」：命令行读不到、子进程、多开实例都不算，宁漏不误——
-/// 误判的代价是用户明明能启动却被拦下。本次启动自带 `--user-data-dir`（用户在附加参数里
-/// 指定了数据目录）时，与默认目录的主实例不共用单实例锁，直接返回空。
+/// 识别两类挡路主进程：
+/// 1. 确定没带本次调试端口的主进程（issue #2764）；
+/// 2. 虽带本次调试端口，但虚拟账号 SPKI 参数与本次启动不一致的主进程（issue #3840）：
+///    Electron 单实例锁会把新启动交给旧进程后立即退出，旧进程既不会获得新的
+///    `CODEX_CA_CERTIFICATE` / `CODEX_API_BASE_URL`，也不会更新 SPKI 白名单。
+///
+/// 命令行读不到、子进程、多开实例都不算，宁漏不误——误判的代价是用户明明能启动却被拦下。
+/// 本次启动自带 `--user-data-dir`（用户在附加参数里指定了数据目录）时，与默认目录的主实例
+/// 不共用单实例锁，直接返回空。
 #[cfg(any(windows, test))]
 pub fn main_instances_blocking_debug_launch(
     candidates: impl IntoIterator<Item = u32>,
     debug_port: u16,
     launch_args: &[String],
-    mut command_line: impl FnMut(u32) -> Option<String>,
+    command_line: impl FnMut(u32) -> Option<String>,
 ) -> Vec<u32> {
+    blocking_main_instances_for_debug_launch(candidates, debug_port, launch_args, false, command_line)
+        .map(|blocking| blocking.process_ids)
+        .unwrap_or_default()
+}
+
+/// 同 [`main_instances_blocking_debug_launch`]，并结合 CDP 端口探测区分阻挡原因（纯逻辑）。
+///
+/// - 当已有主进程虽监听了本次调试端口、但虚拟账号 SPKI 参数与预期不一致时，**即使
+///   `cdp_endpoint_available` 为 true 也必须拦截**：正是旧进程在占着该调试端口，复用它
+///   会导致 `codex app-server` 缺少 `CODEX_CA_CERTIFICATE` 连不上 `localhost:8000`
+///   （触发 432 `Workspace routing is unavailable` / 无法加载工作空间设置，issue #3840）；
+/// - 仅缺少调试端口时沿用原有行为：`cdp_endpoint_available` 为 true 时交回复用，不误拦。
+#[cfg(any(windows, test))]
+pub fn blocking_main_instances_for_debug_launch(
+    candidates: impl IntoIterator<Item = u32>,
+    debug_port: u16,
+    launch_args: &[String],
+    cdp_endpoint_available: bool,
+    mut command_line: impl FnMut(u32) -> Option<String>,
+) -> Option<BlockingMainInstances> {
     if launch_args
         .iter()
         .any(|arg| arg.trim_start_matches('"').starts_with("--user-data-dir"))
     {
-        return Vec::new();
+        return None;
     }
-    let mut ids = candidates
-        .into_iter()
-        .filter(|process_id| {
-            classify_existing_codex_process(command_line(*process_id).as_deref(), debug_port)
-                == ExistingCodexProcess::MainWithoutDebugPort
-        })
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    let expected_spki = expected_compat_spki_arg(launch_args);
+    let mut missing_port_ids = Vec::new();
+    let mut compat_mismatch_ids = Vec::new();
+    for process_id in candidates {
+        let Some(cmd) = command_line(process_id) else {
+            continue;
+        };
+        match classify_existing_codex_process(Some(cmd.as_str()), debug_port) {
+            ExistingCodexProcess::MainWithoutDebugPort => missing_port_ids.push(process_id),
+            ExistingCodexProcess::MainWithDebugPort => {
+                if !command_line_matches_compat_spki(&cmd, expected_spki) {
+                    compat_mismatch_ids.push(process_id);
+                }
+            }
+            ExistingCodexProcess::Child
+            | ExistingCodexProcess::IsolatedInstance
+            | ExistingCodexProcess::Unknown => {}
+        }
+    }
+    if !compat_mismatch_ids.is_empty() {
+        if !cdp_endpoint_available {
+            compat_mismatch_ids.extend(missing_port_ids);
+        }
+        compat_mismatch_ids.sort_unstable();
+        compat_mismatch_ids.dedup();
+        return Some(BlockingMainInstances {
+            process_ids: compat_mismatch_ids,
+            reason: BlockingMainInstanceReason::CompatArgsMismatch,
+        });
+    }
+    if !missing_port_ids.is_empty() && !cdp_endpoint_available {
+        missing_port_ids.sort_unstable();
+        missing_port_ids.dedup();
+        return Some(BlockingMainInstances {
+            process_ids: missing_port_ids,
+            reason: BlockingMainInstanceReason::MissingDebugPort,
+        });
+    }
+    None
 }
 
 /// 两个 exe 路径是否属于同一个 MSIX 包族（同名 + 同发布者，版本 / 架构可以不同）。
@@ -740,6 +1271,59 @@ fn windows_apps_package_family(path: &str) -> Option<(String, String)> {
     (!name.is_empty() && !publisher_id.is_empty()).then_some((name, publisher_id))
 }
 
+/// 从 `…\WindowsApps\<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>\…` 取出 `<Version>`（小写）。
+#[cfg(any(windows, test))]
+pub fn windows_apps_package_version(path: &str) -> Option<String> {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    let (_, after) = normalized.split_once("\\windowsapps\\")?;
+    let package_full_name = after.split('\\').next()?;
+    let segments = package_full_name.split('_').collect::<Vec<_>>();
+    if segments.len() < 5 {
+        return None;
+    }
+    let version = segments.get(1)?.trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// 找出受管打包版 Codex 退出后仍在运行的同包族替代主进程 PID（issue #3823）。
+///
+/// 用于区分「Codex 自动更新后由新版本进程正常接管」与「真正崩溃退出」：
+/// - 排除刚刚退出的旧 PID；
+/// - 排除 Electron 子进程（`--type=`）与带 `--user-data-dir` 的隔离多开实例；
+/// - 读到命令行时，只要是同包族的主进程即视为接替（不只依赖 `--codex-update-attempt`）；
+/// - 即使权限受限读不到新进程命令行，只要路径属于同包族且 MSIX 版本号已变化，也识别为更新接替。
+#[cfg(any(windows, test))]
+pub fn replacement_packaged_codex_main_pids(
+    candidates: impl IntoIterator<Item = (u32, String)>,
+    old_executable: &str,
+    exited_pid: Option<u32>,
+    debug_port: u16,
+    mut command_line: impl FnMut(u32) -> Option<String>,
+) -> Vec<u32> {
+    let old_version = windows_apps_package_version(old_executable);
+    let mut ids = candidates
+        .into_iter()
+        .filter(|(pid, _)| Some(*pid) != exited_pid)
+        .filter(|(pid, path)| {
+            match classify_existing_codex_process(command_line(*pid).as_deref(), debug_port) {
+                ExistingCodexProcess::MainWithoutDebugPort
+                | ExistingCodexProcess::MainWithDebugPort => true,
+                ExistingCodexProcess::Child | ExistingCodexProcess::IsolatedInstance => false,
+                ExistingCodexProcess::Unknown => {
+                    let candidate_version = windows_apps_package_version(path);
+                    old_version.is_some()
+                        && candidate_version.is_some()
+                        && candidate_version != old_version
+                }
+            }
+        })
+        .map(|(pid, _)| pid)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// 已有主实例挡住启动时给用户看的提示。
 pub fn existing_main_instance_blocks_launch_message(
     debug_port: u16,
@@ -757,6 +1341,30 @@ pub fn existing_main_instance_blocks_launch_message(
          如果它与本次启动共用用户数据目录，新进程可能将请求交给已有实例后退出，\
          导致本次端口无法注入。关闭窗口或托盘图标消失并不代表主进程已退出。\
          可以在 Codex++ 中点击「重启 Codex」尝试恢复；无法确认目标身份时会保留进程并提示原因。"
+    )
+}
+
+/// 已有主实例虽带调试端口、但虚拟账号（本地账号）证书/启动环境不一致时给用户看的提示（issue #3840）。
+pub fn existing_main_instance_compat_mismatch_message(
+    executable_name: &str,
+    process_ids: &[u32],
+    compat_enabled: bool,
+) -> String {
+    let ids = process_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let state_hint = if compat_enabled {
+        "未携带「解锁更多入口」所需的本地证书与启动环境变量"
+    } else {
+        "仍携带旧的「解锁更多入口」证书参数，而当前设置已关闭「解锁更多入口」"
+    };
+    format!(
+        "检测到正在运行的同包 Codex 主进程（{executable_name}，PID {ids}）{state_hint}。\
+         直接复用已有窗口无法更新运行中进程的证书信任与环境变量，继续使用可能出现\
+         「无法加载工作空间设置 / 432 Workspace routing is unavailable」。\
+         请在 Codex++ 中点击「重启 Codex」以重新启动并应用新的登录身份配置。"
     )
 }
 
@@ -840,8 +1448,8 @@ pub fn may_clean_up_after_blocking_main_instance(
 /// 等待期过后仍需强制结束的进程（纯函数，读创建时间通过参数注入）。
 ///
 /// `recorded` 是动手前记下的 `(pid, 创建时间)`，调用方只传仍在运行的那些。等待期间
-/// 原进程可能已退出、PID 被别的进程复用：记录过创建时间的，必须与现在读到的一致才算
-/// 同一个进程；当时就读不到创建时间的（只有主进程本身可能出现）保持原判断。
+/// 原进程可能已退出、PID 被别的进程复用：只有记录过创建时间且与现在读到的一致时才算
+/// 同一个进程；当时就读不到创建时间的不能盲目强杀，避免 PID 复用误杀无关进程。
 #[cfg(any(windows, test))]
 pub fn processes_still_to_force_stop(
     recorded: &[(u32, Option<u64>)],
@@ -851,7 +1459,7 @@ pub fn processes_still_to_force_stop(
         .iter()
         .filter(|(process_id, recorded_birth)| match recorded_birth {
             Some(recorded_birth) => birth(*process_id) == Some(*recorded_birth),
-            None => true,
+            None => false,
         })
         .map(|(process_id, _)| *process_id)
         .collect()
@@ -878,6 +1486,14 @@ pub fn prepare_main_instance_wrapper_with_env(
     let path = state_dir.join(MAIN_WRAPPER_FILE_NAME);
     std::fs::write(&path, script.as_bytes())
         .with_context(|| format!("写入主实例包上下文 wrapper 失败：{}", path.display()))?;
+    // 同步写出无控制台 helper 规格文件（含同路径诊断轨迹），供 Windows GUI 路径优先使用（issue #3948）。
+    let spec = build_main_instance_exec_spec(
+        executable,
+        args,
+        extra_env,
+        Some(main_wrapper_trace_path(&path)),
+    );
+    write_packaged_exec_spec(&packaged_exec_spec_path(&path), &spec)?;
     Ok(path)
 }
 
@@ -969,11 +1585,46 @@ impl AumidActivationWatch {
     }
 }
 
+/// `Invoke-CommandInDesktopPackage` 在包上下文中要执行的启动目标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationTarget<'a> {
+    /// 首选：经 GUI 子系统管理器自身 `--codex-plus-packaged-exec "<spec.json>"` 拉起目标，
+    /// 避免 `cmd.exe` 在任务栏弹出黑框闪烁（issue #3948）。
+    PackagedExecHelper {
+        helper_exe: &'a Path,
+        spec_path: &'a Path,
+    },
+    /// 兜底：经 `cmd.exe /d /c "<wrapper.cmd>"` 执行批处理 wrapper。
+    CmdWrapper(&'a Path),
+}
+
+/// 决定包上下文激活使用 GUI helper 还是回退 `cmd.exe` wrapper（纯函数，便于单测）。
+pub fn resolve_activation_target<'a>(
+    wrapper_path: &'a Path,
+    current_exe: Option<&'a Path>,
+    spec_path: &'a Path,
+    helper_exe_exists: bool,
+    spec_exists: bool,
+) -> ActivationTarget<'a> {
+    if helper_exe_exists
+        && spec_exists
+        && let Some(helper_exe) =
+            current_exe.filter(|exe| is_packaged_exec_manager_executable(exe))
+    {
+        return ActivationTarget::PackagedExecHelper {
+            helper_exe,
+            spec_path,
+        };
+    }
+    ActivationTarget::CmdWrapper(wrapper_path)
+}
+
 /// 拼出在包上下文里执行 wrapper 的 PowerShell 脚本（纯函数，可在 macOS 上单测）。
 ///
 /// 核心是
 /// `Invoke-CommandInDesktopPackage -PackageFamilyName '<PFN>' -AppId '<AppId>' -Command 'cmd.exe'
-/// -Args '/d /c "<wrapper>"' -PreventBreakaway`，外加：
+/// -Args '/d /c "<wrapper>"' -PreventBreakaway`（使用 [`activation_script_for_target`] 可切换为
+/// GUI helper 路径），外加：
 /// - 前置 `$ErrorActionPreference = 'Stop'`：失败要变成非零退出码，否则会被当成激活成功；
 /// - 输出 UTF-8 并打 `HOST=` 标记（PowerShell 版本 / 是否 64 位），cmdlet 抛错时打 `ERROR=`
 ///   标记（异常类型、HRESULT、消息）后 `exit 1`，下次失败能直接从日志看出原因（issue #2747）；
@@ -993,12 +1644,27 @@ pub fn activation_script(
     activation_script_watching(app_user_model_id, wrapper_path, wait_port, None)
 }
 
-/// 同 [`activation_script`]；`watch_process` 为进程名（不带 `.exe`）时，宿主等端口期间
-/// 顺带记下见过的同名进程，最后输出 `SEEN_PIDS=`（issue #2764：区分「Codex 根本没起来」
-/// 与「起来后又退了」）。不等端口时忽略。
+/// 同 [`activation_script`]；`watch_process` 为进程名（不带 `.exe`）时，仅在等端口超时未就绪后
+/// 采样一次同名进程并输出 `SEEN_PIDS=`（issue #2764 / #3948：保留失败诊断，同时避免每 250ms
+/// 轮询 `Get-Process` 拖慢正常启动）。不等端口时忽略。
 pub fn activation_script_watching(
     app_user_model_id: &str,
     wrapper_path: &Path,
+    wait_port: Option<u16>,
+    watch_process: Option<&str>,
+) -> anyhow::Result<String> {
+    activation_script_for_target(
+        app_user_model_id,
+        ActivationTarget::CmdWrapper(wrapper_path),
+        wait_port,
+        watch_process,
+    )
+}
+
+/// 按指定的 [`ActivationTarget`]（GUI helper 或 `cmd.exe` wrapper）拼出包上下文激活脚本。
+pub fn activation_script_for_target(
+    app_user_model_id: &str,
+    target: ActivationTarget<'_>,
     wait_port: Option<u16>,
     watch_process: Option<&str>,
 ) -> anyhow::Result<String> {
@@ -1006,7 +1672,7 @@ pub fn activation_script_watching(
     activation_script_for(
         &package_family_name,
         &app_id,
-        wrapper_path,
+        target,
         wait_port,
         watch_process,
     )
@@ -1015,13 +1681,26 @@ pub fn activation_script_watching(
 fn activation_script_for(
     package_family_name: &str,
     app_id: &str,
-    wrapper_path: &Path,
+    target: ActivationTarget<'_>,
     wait_port: Option<u16>,
     watch_process: Option<&str>,
 ) -> anyhow::Result<String> {
     let package_family_name = powershell_literal(package_family_name)?;
     let app_id = powershell_literal(app_id)?;
-    let wrapper = powershell_literal(&path_text(wrapper_path)?)?;
+    let (command_literal, args_literal) = match target {
+        ActivationTarget::PackagedExecHelper {
+            helper_exe,
+            spec_path,
+        } => {
+            let helper = powershell_literal(&path_text(helper_exe)?)?;
+            let spec = powershell_literal(&path_text(spec_path)?)?;
+            (helper, format!("{PACKAGED_EXEC_FLAG} \"{spec}\""))
+        }
+        ActivationTarget::CmdWrapper(wrapper_path) => {
+            let wrapper = powershell_literal(&path_text(wrapper_path)?)?;
+            ("cmd.exe".to_string(), format!("/d /c \"{wrapper}\""))
+        }
+    };
     let watch_process = watch_process
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -1039,8 +1718,8 @@ fn activation_script_for(
     script.push_str(&format!(
         "-PackageFamilyName '{package_family_name}' -AppId '{app_id}' "
     ));
-    script.push_str("-Command 'cmd.exe' ");
-    script.push_str(&format!("-Args '/d /c \"{wrapper}\"' "));
+    script.push_str(&format!("-Command '{command_literal}' "));
+    script.push_str(&format!("-Args '{args_literal}' "));
     script.push_str("-PreventBreakaway } ");
     script.push_str(
         "catch { \"ERROR=$($_.Exception.GetType().FullName) \
@@ -1050,27 +1729,25 @@ fn activation_script_for(
     // 解析侧只认这个前缀，避免把无关数字当成 PID。
     script.push_str("if ($created -and $created.Id) { \"PID=$($created.Id)\" }");
     if let Some(port) = wait_port.filter(|port| *port != 0) {
-        // 等端口期间每轮记下同名进程（只诊断用，失败不影响激活）。
-        let (seen_init, seen_sample, seen_report) = match &watch_process {
-            Some(name) => (
-                "$seen = @{}; ".to_string(),
-                format!(
-                    "try {{ Get-Process -Name '{name}' -ErrorAction SilentlyContinue | \
-                     ForEach-Object {{ $seen[$_.Id] = 1 }} }} catch {{}}; "
-                ),
-                "; \"SEEN_PIDS=$(@($seen.Keys | Sort-Object) -join ',')\"".to_string(),
-            ),
-            None => (String::new(), String::new(), String::new()),
-        };
         // 只看端口能否连上（Codex 是否已启动）；是不是 Codex 的 CDP 由调用方再判。
+        // 正常启动期间不再每轮跑 Get-Process（issue #3948），只在超时未就绪后采一次诊断快照。
+        let seen_on_timeout = match &watch_process {
+            Some(name) => format!(
+                "; if (-not $ready) {{ $seen = @{{}}; \
+                 try {{ Get-Process -Name '{name}' -ErrorAction SilentlyContinue | \
+                 ForEach-Object {{ $seen[$_.Id] = 1 }} }} catch {{}}; \
+                 \"SEEN_PIDS=$(@($seen.Keys | Sort-Object) -join ',')\" }}"
+            ),
+            None => String::new(),
+        };
         script.push_str(&format!(
-            "; {seen_init}$ready = $false; $deadline = [DateTime]::UtcNow.AddSeconds({HOST_PORT_WAIT_SECS}); \
+            "; $ready = $false; $deadline = [DateTime]::UtcNow.AddSeconds({HOST_PORT_WAIT_SECS}); \
              while (-not $ready -and [DateTime]::UtcNow -lt $deadline) {{ \
-             {seen_sample}$client = New-Object System.Net.Sockets.TcpClient; \
+             $client = New-Object System.Net.Sockets.TcpClient; \
              try {{ $ready = $client.ConnectAsync('127.0.0.1', {port}).Wait(500) -and $client.Connected }} \
              catch {{}} finally {{ $client.Close() }}; \
              if (-not $ready) {{ Start-Sleep -Milliseconds 250 }} }}; \
-             \"PORT_READY=$([int]$ready)\"{seen_report}"
+             \"PORT_READY=$([int]$ready)\"{seen_on_timeout}"
         ));
     }
     Ok(script)
@@ -1277,12 +1954,58 @@ fn activate_in_package_context_blocking(
     wait_port: Option<u16>,
     watch_process: Option<&str>,
 ) -> anyhow::Result<PackageContextActivation> {
+    let current_exe = std::env::current_exe().ok();
+    let spec_path = packaged_exec_spec_path(wrapper_path);
+    let primary_target = resolve_activation_target(
+        wrapper_path,
+        current_exe.as_deref(),
+        &spec_path,
+        current_exe.as_deref().is_some_and(Path::is_file),
+        spec_path.is_file(),
+    );
+    match run_activation_for_target_blocking(
+        package_family_name,
+        app_id,
+        wrapper_path,
+        primary_target,
+        wait_port,
+        watch_process,
+    ) {
+        Ok(activation) => Ok(activation),
+        Err(primary_error)
+            if matches!(primary_target, ActivationTarget::PackagedExecHelper { .. })
+                && wrapper_path.is_file() =>
+        {
+            // 若包上下文下无法直接拉起 GUI helper（例如特殊目录 ACL），自动退回 cmd.exe wrapper。
+            run_activation_for_target_blocking(
+                package_family_name,
+                app_id,
+                wrapper_path,
+                ActivationTarget::CmdWrapper(wrapper_path),
+                wait_port,
+                watch_process,
+            )
+            .with_context(|| format!("无控制台 helper 激活失败（{primary_error:#}），回退 cmd.exe 也失败"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn run_activation_for_target_blocking(
+    package_family_name: &str,
+    app_id: &str,
+    wrapper_path: &Path,
+    target: ActivationTarget<'_>,
+    wait_port: Option<u16>,
+    watch_process: Option<&str>,
+) -> anyhow::Result<PackageContextActivation> {
     use std::os::windows::process::CommandExt;
 
     let script = activation_script_for(
         package_family_name,
         app_id,
-        wrapper_path,
+        target,
         wait_port,
         watch_process,
     )?;
@@ -1304,7 +2027,7 @@ fn activate_in_package_context_blocking(
         .stdout(stdout)
         .stderr(stderr)
         .creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-    // issue #2764：这些开关会经 powershell → cmd 一路传给 Codex，先在源头去掉。
+    // issue #2764：这些开关会经 powershell → cmd/helper 一路传给 Codex，先在源头去掉。
     for name in SCRUBBED_CODEX_ENV_VARS {
         command.env_remove(name);
     }
@@ -1429,7 +2152,12 @@ fn direct_launch_command_with_env(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    // 与 wrapper / PowerShell 激活保持一致：清掉会干扰 Codex 正常启动的环境变量。
+    for name in SCRUBBED_CODEX_ENV_VARS {
+        command.env_remove(name);
+    }
+    command
         .env(STATE_DIR_ENV, state_dir)
         .env("CODEX_PLUS_MULTI_INSTANCE", "1")
         // 与 wrapper 一致：回环地址不走系统代理（issue #3131）。
@@ -1475,12 +2203,21 @@ fn path_text(path: &Path) -> anyhow::Result<String> {
 }
 
 /// PowerShell 单引号字符串字面量：内部的 `'` 用 `''` 转义。
+///
+/// PowerShell 词法分析器会把 Unicode 弯单引号（U+2018..=U+201B）当作单引号边界解析，
+/// 可能导致字符串提前闭合引发命令注入，因此直接拒绝。
 fn powershell_literal(value: &str) -> anyhow::Result<String> {
     if value.is_empty() {
         bail!("PowerShell 参数不能为空");
     }
     if value.contains('\r') || value.contains('\n') || value.contains('\0') {
         bail!("PowerShell 参数包含不可见控制字符，拒绝拼进命令：{value}");
+    }
+    if value
+        .chars()
+        .any(|ch| matches!(ch, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'))
+    {
+        bail!("PowerShell 参数包含 Unicode 单引号字符，拒绝拼进命令：{value}");
     }
     Ok(value.replace('\'', "''"))
 }
@@ -1833,6 +2570,28 @@ mod tests {
         let script = activation_script(AUMID, Path::new(r"C:\Users\O'Brien\w.cmd"), None).unwrap();
 
         assert!(script.contains(r#"-Args '/d /c "C:\Users\O''Brien\w.cmd"'"#));
+    }
+
+    #[test]
+    fn activation_script_rejects_unicode_smart_single_quotes() {
+        for quote in ['\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'] {
+            let wrapper = format!(r"C:\Users\bad{quote};calc\w.cmd");
+            assert!(
+                activation_script(AUMID, Path::new(&wrapper), None).is_err(),
+                "Unicode smart quote {quote:?} must be rejected in wrapper path"
+            );
+            let watch = format!("ChatGPT{quote};calc");
+            assert!(
+                activation_script_watching(
+                    AUMID,
+                    Path::new(r"C:\s\w.cmd"),
+                    Some(9229),
+                    Some(&watch),
+                )
+                .is_err(),
+                "Unicode smart quote {quote:?} must be rejected in watch_process"
+            );
+        }
     }
 
     #[test]
@@ -2332,6 +3091,12 @@ mod tests {
             std::ffi::OsStr::new("CODEX_ELECTRON_USER_DATA_PATH"),
             None
         )));
+        for name in SCRUBBED_CODEX_ENV_VARS {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "direct_launch_command 必须清除 {name}"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -2583,6 +3348,125 @@ mod tests {
     }
 
     #[test]
+    fn main_instances_blocking_debug_launch_detects_compat_spki_mismatch_on_same_debug_port() {
+        let spki = "--ignore-certificate-errors-spki-list=abc123==".to_string();
+        let old_spki = "--ignore-certificate-errors-spki-list=old999==";
+        // 已有主进程开了本次调试端口，但未带虚拟账号 SPKI 参数（切换虚拟账号前已启动）→ 必须拦截。
+        assert_eq!(
+            main_instances_blocking_debug_launch(
+                [101],
+                9229,
+                std::slice::from_ref(&spki),
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229")),
+            ),
+            vec![101]
+        );
+        // 证书指纹变化导致 SPKI 不一致 → 必须拦截。
+        assert_eq!(
+            main_instances_blocking_debug_launch(
+                [102],
+                9229,
+                std::slice::from_ref(&spki),
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229 {old_spki}")),
+            ),
+            vec![102]
+        );
+        // 虚拟账号已关闭，但旧主进程仍带着旧 SPKI 参数 → 必须拦截。
+        assert_eq!(
+            main_instances_blocking_debug_launch(
+                [103],
+                9229,
+                &[],
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229 {spki}")),
+            ),
+            vec![103]
+        );
+        // 端口与 SPKI 完全一致 → 允许复用。
+        assert!(
+            main_instances_blocking_debug_launch(
+                [104],
+                9229,
+                std::slice::from_ref(&spki),
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229 {spki}")),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn blocking_main_instances_still_flags_compat_mismatch_when_cdp_endpoint_is_available() {
+        let spki = "--ignore-certificate-errors-spki-list=abc123==".to_string();
+        // 旧进程就在监听 9229（cdp_endpoint_available = true），但缺虚拟账号 SPKI：
+        // 必须仍返回 CompatArgsMismatch，不能因端口可连而静默复用旧进程（issue #3840）。
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [201],
+                9229,
+                std::slice::from_ref(&spki),
+                true,
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229")),
+            ),
+            Some(BlockingMainInstances {
+                process_ids: vec![201],
+                reason: BlockingMainInstanceReason::CompatArgsMismatch,
+            })
+        );
+        // 缺少调试端口时保持既有语义：cdp_endpoint_available = true 时不拦，false 时拦。
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [202],
+                9229,
+                &[],
+                true,
+                |_| Some(STORE_EXE.to_string()),
+            ),
+            None
+        );
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [202],
+                9229,
+                &[],
+                false,
+                |_| Some(STORE_EXE.to_string()),
+            ),
+            Some(BlockingMainInstances {
+                process_ids: vec![202],
+                reason: BlockingMainInstanceReason::MissingDebugPort,
+            })
+        );
+        // 带 --user-data-dir 的隔离启动不受主进程 SPKI 状态影响。
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [201],
+                9229,
+                &[spki, "--user-data-dir=C:\\custom".to_string()],
+                true,
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229")),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compat_mismatch_message_guides_user_to_restart_codex() {
+        let enabled_msg =
+            existing_main_instance_compat_mismatch_message("ChatGPT.exe", &[28480], true);
+        assert!(enabled_msg.contains("ChatGPT.exe"));
+        assert!(enabled_msg.contains("28480"));
+        assert!(enabled_msg.contains("解锁更多入口"));
+        assert!(!enabled_msg.contains("虚拟账号"));
+        assert!(enabled_msg.contains("重启 Codex"));
+        assert!(enabled_msg.contains("432"));
+
+        let disabled_msg =
+            existing_main_instance_compat_mismatch_message("ChatGPT.exe", &[28480], false);
+        assert!(disabled_msg.contains("已关闭「解锁更多入口」"));
+        assert!(!disabled_msg.contains("虚拟账号"));
+        assert!(disabled_msg.contains("重启 Codex"));
+    }
+
+    #[test]
     fn package_family_match_ignores_version_but_not_other_packages() {
         let ours = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1023.6621.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
         // 更新后旧版本目录里还在跑的 Codex：同一包族。
@@ -2757,7 +3641,7 @@ mod tests {
     #[test]
     fn force_stop_skips_processes_whose_pid_was_reused_while_waiting() {
         let recorded = [(100, Some(10)), (200, Some(20)), (300, None)];
-        // 100 未变；200 已退出、PID 被创建时间不同的进程复用；300 当时就读不到创建时间。
+        // 100 未变；200 已退出、PID 被创建时间不同的进程复用；300 当时读不到创建时间，同样不强杀以防 PID 复用误伤。
         let birth = |pid: u32| match pid {
             100 => Some(10),
             200 => Some(99),
@@ -2765,7 +3649,7 @@ mod tests {
         };
         assert_eq!(
             processes_still_to_force_stop(&recorded, birth),
-            vec![100, 300]
+            vec![100]
         );
         // 现在读不到创建时间（进程刚退出）：记录过的就不再强杀。
         assert_eq!(
@@ -2815,18 +3699,25 @@ mod tests {
     }
 
     #[test]
-    fn activation_script_can_watch_codex_processes_while_waiting_for_the_port() {
+    fn activation_script_can_watch_codex_processes_only_after_port_wait_times_out() {
         let script =
             activation_script_watching(AUMID, Path::new(r"C:\s\w.cmd"), Some(9229), Some("ChatGPT"))
                 .unwrap();
-        let init = script.find("$seen = @{}; $ready = $false;").unwrap();
+        let while_start = script.find("while (-not $ready").unwrap();
+        let port_ready = script.find("\"PORT_READY=$([int]$ready)\"").unwrap();
+        let wait_loop = &script[while_start..port_ready];
+        // issue #3948：正常等待端口期间每 250ms 轮询不得再调用 Get-Process，避免拖慢启动。
+        assert!(wait_loop.contains("ConnectAsync('127.0.0.1', 9229)"));
+        assert!(
+            !wait_loop.contains("Get-Process"),
+            "等待端口的 while 循环内不应调用 Get-Process：{wait_loop}"
+        );
         let sample = script
-            .find("Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue")
+            .find("if (-not $ready) { $seen = @{}; try { Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue")
             .unwrap();
-        let connect = script.find("ConnectAsync('127.0.0.1', 9229)").unwrap();
-        assert!(init < sample && sample < connect);
+        assert!(port_ready < sample, "仅在等待端口超时后采样一次同名进程");
         assert!(script.ends_with(
-            "\"PORT_READY=$([int]$ready)\"; \"SEEN_PIDS=$(@($seen.Keys | Sort-Object) -join ',')\""
+            "\"SEEN_PIDS=$(@($seen.Keys | Sort-Object) -join ',')\" }"
         ));
         // 进程名同样走单引号字面量转义。
         let quoted =
@@ -2842,6 +3733,333 @@ mod tests {
         // 原入口保持原样。
         let plain = activation_script(AUMID, Path::new(r"C:\s\w.cmd"), Some(9229)).unwrap();
         assert!(!plain.contains("SEEN_PIDS"));
+        assert!(!plain.contains("Get-Process"));
+    }
+
+    #[test]
+    fn packaged_exec_spec_roundtrips_json_and_validates_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let spec_path = temp.path().join("packaged-launch-main.exec.json");
+        let spec = PackagedExecSpec {
+            executable: PathBuf::from(WINDOWS_EXE),
+            args: vec![
+                "--remote-debugging-port=9229".to_string(),
+                r"--user-data-dir=C:\Users\力作02\user data".to_string(),
+            ],
+            cwd: Some(PathBuf::from(r"C:\Program Files\WindowsApps\OpenAI.Codex\app")),
+            scrub_env: SCRUBBED_CODEX_ENV_VARS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            env: vec![
+                ("NO_PROXY".to_string(), "localhost,127.0.0.1,::1".to_string()),
+                ("CODEX_API_BASE_URL".to_string(), "http://127.0.0.1:8000".to_string()),
+            ],
+            trace_path: Some(temp.path().join("packaged-launch-main.trace.log")),
+            cleanup_spec: true,
+        };
+        write_packaged_exec_spec(&spec_path, &spec).unwrap();
+        let loaded = read_packaged_exec_spec(&spec_path).unwrap();
+        assert_eq!(loaded, spec);
+
+        // 拒绝非法规格：空 exe 或带 '=' 的环境变量名。
+        let bad_env = PackagedExecSpec {
+            env: vec![("BAD=KEY".to_string(), "1".to_string())],
+            ..spec.clone()
+        };
+        write_packaged_exec_spec(&spec_path, &bad_env).unwrap();
+        assert!(read_packaged_exec_spec(&spec_path).is_err());
+
+        let bad_exe = PackagedExecSpec {
+            executable: PathBuf::new(),
+            ..spec
+        };
+        write_packaged_exec_spec(&spec_path, &bad_exe).unwrap();
+        assert!(read_packaged_exec_spec(&spec_path).is_err());
+    }
+
+    #[test]
+    fn prepare_wrappers_emit_matching_packaged_exec_specs() {
+        let temp = tempfile::tempdir().unwrap();
+        let extra_env = [
+            ("CODEX_API_BASE_URL", "http://127.0.0.1:8000".to_string()),
+            ("CODEX_CA_CERTIFICATE", r"C:\Users\力作02\ca.pem".to_string()),
+        ];
+
+        // 主实例
+        let main_wrapper = prepare_main_instance_wrapper_with_env(
+            temp.path(),
+            Path::new("/app/ChatGPT.exe"),
+            &[
+                "--remote-debugging-port=9229".to_string(),
+                "--do-not-de-elevate".to_string(),
+            ],
+            &extra_env,
+        )
+        .unwrap();
+        let main_spec = read_packaged_exec_spec(&packaged_exec_spec_path(&main_wrapper)).unwrap();
+        assert_eq!(main_spec.executable, PathBuf::from("/app/ChatGPT.exe"));
+        assert_eq!(
+            main_spec.args,
+            vec!["--remote-debugging-port=9229", "--do-not-de-elevate"]
+        );
+        assert_eq!(main_spec.cwd, Some(PathBuf::from("/app")));
+        assert_eq!(
+            main_spec.trace_path,
+            Some(main_wrapper_trace_path(&main_wrapper))
+        );
+        assert!(main_spec.cleanup_spec);
+        for name in SCRUBBED_CODEX_ENV_VARS {
+            assert!(main_spec.scrub_env.iter().any(|entry| entry == name));
+        }
+        assert!(main_spec.env.iter().any(|(k, _)| k == "NO_PROXY"));
+        assert!(main_spec.env.contains(&(
+            "CODEX_API_BASE_URL".to_string(),
+            "http://127.0.0.1:8000".to_string()
+        )));
+        assert!(main_spec.env.contains(&(
+            "CODEX_CA_CERTIFICATE".to_string(),
+            r"C:\Users\力作02\ca.pem".to_string()
+        )));
+
+        // 多开实例
+        let multi_state = temp.path().join("multi-state");
+        let port = free_port();
+        let prepared = prepare_wrapper_script_with_port_args_and_env(
+            &multi_state,
+            Path::new("/app/ChatGPT.exe"),
+            Path::new("/home/codex"),
+            Path::new("/home/sqlite"),
+            Path::new("/home/user data"),
+            port,
+            &[],
+            &[
+                "--remote-debugging-port=1111".to_string(),
+                "--user-data-dir".to_string(),
+                "/ignored".to_string(),
+                "--ignore-certificate-errors-spki-list=abc==".to_string(),
+            ],
+            &extra_env,
+        )
+        .unwrap();
+        let multi_spec =
+            read_packaged_exec_spec(&packaged_exec_spec_path(&prepared.path)).unwrap();
+        assert_eq!(
+            multi_spec.args,
+            vec![
+                format!("--remote-debugging-port={}", prepared.debug_port),
+                format!("--remote-allow-origins=http://127.0.0.1:{}", prepared.debug_port),
+                "--user-data-dir=/home/user data".to_string(),
+                "--ignore-certificate-errors-spki-list=abc==".to_string(),
+            ]
+        );
+        assert!(multi_spec.env.contains(&(
+            "CODEX_PLUS_MULTI_INSTANCE".to_string(),
+            "1".to_string()
+        )));
+        assert!(multi_spec.env.contains(&(
+            "CODEX_ELECTRON_USER_DATA_PATH".to_string(),
+            "/home/user data".to_string()
+        )));
+        assert!(multi_spec.env.contains(&(
+            STATE_DIR_ENV.to_string(),
+            multi_state.to_string_lossy().into_owned()
+        )));
+        assert_eq!(multi_spec.trace_path, None);
+        assert!(multi_spec.cleanup_spec);
+    }
+
+    #[test]
+    fn packaged_exec_command_applies_env_scrubbing_overrides_and_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let spec = PackagedExecSpec {
+            executable: PathBuf::from("/app/ChatGPT.exe"),
+            args: vec!["--remote-debugging-port=9229".to_string()],
+            cwd: Some(temp.path().to_path_buf()),
+            scrub_env: SCRUBBED_CODEX_ENV_VARS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+            env: vec![
+                ("NO_PROXY".to_string(), "localhost,127.0.0.1,::1".to_string()),
+                ("CODEX_API_BASE_URL".to_string(), "http://127.0.0.1:8000".to_string()),
+            ],
+            trace_path: None,
+            cleanup_spec: false,
+        };
+        let command = build_packaged_exec_command(&spec, true);
+        assert_eq!(command.get_program(), std::ffi::OsStr::new("/app/ChatGPT.exe"));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            vec![std::ffi::OsStr::new("--remote-debugging-port=9229")]
+        );
+        assert_eq!(command.get_current_dir(), Some(temp.path()));
+        let envs = command.get_envs().collect::<Vec<_>>();
+        for name in SCRUBBED_CODEX_ENV_VARS {
+            assert!(
+                envs.contains(&(std::ffi::OsStr::new(name), None)),
+                "必须清除 {name}"
+            );
+        }
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("NO_PROXY"),
+            Some(std::ffi::OsStr::new("localhost,127.0.0.1,::1"))
+        )));
+        assert!(envs.contains(&(
+            std::ffi::OsStr::new("CODEX_API_BASE_URL"),
+            Some(std::ffi::OsStr::new("http://127.0.0.1:8000"))
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packaged_exec_helper_spawns_target_scrubs_env_writes_trace_and_cleans_spec() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("spawned.txt");
+        let trace = temp.path().join("packaged-launch-main.trace.log");
+        let spec_path = temp.path().join("packaged-launch-main.exec.json");
+        let script = temp.path().join("probe.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s|%s|%s|%s\\n' \"$ELECTRON_RUN_AS_NODE\" \"$CARGO_MANIFEST_DIR\" \"$CODEX_TEST_FLAG\" \"$1\" > \"{}\"\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let before = std::time::SystemTime::now();
+        // CARGO_MANIFEST_DIR 在 cargo test 下一定存在，把它放进 scrub_env 可以端到端验证继承清除。
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some());
+        let spec = PackagedExecSpec {
+            executable: PathBuf::from("/bin/sh"),
+            args: vec![script.to_string_lossy().into_owned(), "arg-ok".to_string()],
+            cwd: Some(temp.path().to_path_buf()),
+            scrub_env: vec![
+                "ELECTRON_RUN_AS_NODE".to_string(),
+                "CARGO_MANIFEST_DIR".to_string(),
+            ],
+            env: vec![("CODEX_TEST_FLAG".to_string(), "yes".to_string())],
+            trace_path: Some(trace.clone()),
+            cleanup_spec: true,
+        };
+        write_packaged_exec_spec(&spec_path, &spec).unwrap();
+
+        // 非 helper 参数返回 None；正确参数返回 Some(0) 并删除临时 spec。
+        assert_eq!(
+            run_packaged_exec_from_args([OsString::from("codex-plus-plus")]),
+            None
+        );
+        assert_eq!(
+            run_packaged_exec_from_args([
+                OsString::from("codex-plus-plus"),
+                OsString::from(PACKAGED_EXEC_FLAG),
+            ]),
+            Some(1)
+        );
+        assert_eq!(
+            run_packaged_exec_from_args([
+                OsString::from("codex-plus-plus"),
+                OsString::from(PACKAGED_EXEC_FLAG),
+                spec_path.as_os_str().to_owned(),
+            ]),
+            Some(0)
+        );
+        assert!(!spec_path.exists(), "cleanup_spec=true 应在执行后清理临时规格文件");
+
+        // 等待短生命周期的 /bin/sh 写完标记文件。
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.is_file() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "||yes|arg-ok"
+        );
+        let wrapper_path = temp.path().join(MAIN_WRAPPER_FILE_NAME);
+        let trace_text = read_main_wrapper_trace(&wrapper_path, before).unwrap();
+        assert!(trace_text.contains("wrapper started (packaged-exec)"));
+        assert!(trace_text.contains("start errorlevel=0 pid="));
+    }
+
+    #[test]
+    fn activation_target_prefers_gui_manager_helper_and_falls_back_to_cmd_wrapper() {
+        let wrapper = Path::new(r"C:\Users\O'Brien\state\packaged-launch-main.cmd");
+        let spec = packaged_exec_spec_path(wrapper);
+        assert_eq!(
+            spec,
+            PathBuf::from(r"C:\Users\O'Brien\state\packaged-launch-main.exec.json")
+        );
+
+        let manager_exe = Path::new(r"C:\Program Files\Codex++\codex-plus-plus.exe");
+        let branded_exe = Path::new(r"C:\Program Files\Codex++\Codex++.exe");
+        let test_exe = Path::new(r"C:\repo\target\debug\deps\codex_plus_core-1234abcd.exe");
+
+        assert!(is_packaged_exec_manager_executable(manager_exe));
+        assert!(is_packaged_exec_manager_executable(branded_exe));
+        assert!(is_packaged_exec_manager_executable(Path::new(
+            r"C:\Program Files\Codex++\CodexPlusPlus.exe"
+        )));
+        assert!(!is_packaged_exec_manager_executable(test_exe));
+
+        // GUI 管理器 + 规格文件存在 → 走无控制台 helper。
+        let helper_target =
+            resolve_activation_target(wrapper, Some(manager_exe), &spec, true, true);
+        assert_eq!(
+            helper_target,
+            ActivationTarget::PackagedExecHelper {
+                helper_exe: manager_exe,
+                spec_path: &spec,
+            }
+        );
+
+        // 非管理器二进制（如测试程序）、缺少 current_exe、或缺少规格文件 → 自动回退 cmd.exe。
+        assert_eq!(
+            resolve_activation_target(wrapper, Some(test_exe), &spec, true, true),
+            ActivationTarget::CmdWrapper(wrapper)
+        );
+        assert_eq!(
+            resolve_activation_target(wrapper, None, &spec, true, true),
+            ActivationTarget::CmdWrapper(wrapper)
+        );
+        assert_eq!(
+            resolve_activation_target(wrapper, Some(manager_exe), &spec, false, true),
+            ActivationTarget::CmdWrapper(wrapper)
+        );
+        assert_eq!(
+            resolve_activation_target(wrapper, Some(manager_exe), &spec, true, false),
+            ActivationTarget::CmdWrapper(wrapper)
+        );
+
+        // 验证 GUI helper 模式的 PowerShell 脚本生成与单引号转义。
+        let script = activation_script_for_target(
+            AUMID,
+            ActivationTarget::PackagedExecHelper {
+                helper_exe: Path::new(r"C:\Program Files\O'Brien\codex-plus-plus.exe"),
+                spec_path: &spec,
+            },
+            Some(9229),
+            Some("ChatGPT"),
+        )
+        .unwrap();
+        assert!(script.contains(r"-Command 'C:\Program Files\O''Brien\codex-plus-plus.exe'"));
+        assert!(script.contains(
+            r#"-Args '--codex-plus-packaged-exec "C:\Users\O''Brien\state\packaged-launch-main.exec.json"'"#
+        ));
+        assert!(!script.contains("-Command 'cmd.exe'"));
+        assert!(script.contains("-PreventBreakaway"));
+        // 拒绝 Unicode 弯单引号注入。
+        assert!(
+            activation_script_for_target(
+                AUMID,
+                ActivationTarget::PackagedExecHelper {
+                    helper_exe: Path::new("C:\\bad\u{2019};calc\\codex-plus-plus.exe"),
+                    spec_path: &spec,
+                },
+                None,
+                None,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3047,5 +4265,53 @@ mod tests {
                 format!("--user-data-dir={}", user_data_dir.display()),
             ]
         }));
+    }
+
+    #[test]
+    fn replacement_packaged_codex_detects_updated_main_process_and_filters_children_and_isolated() {
+        let old_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        let new_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        assert_eq!(
+            windows_apps_package_version(old_exe).as_deref(),
+            Some("26.1212.5555.0")
+        );
+        assert_eq!(
+            windows_apps_package_version(new_exe).as_deref(),
+            Some("26.1215.2850.0")
+        );
+        assert!(same_windows_apps_package_family(old_exe, new_exe));
+
+        let candidates = vec![
+            (41692, old_exe.to_string()),
+            (9236, new_exe.to_string()),
+            (9237, new_exe.to_string()),
+            (9238, new_exe.to_string()),
+            (9239, new_exe.to_string()),
+            (9240, old_exe.to_string()),
+        ];
+        let pids = replacement_packaged_codex_main_pids(
+            candidates,
+            old_exe,
+            Some(41692),
+            9229,
+            |pid| match pid {
+                // 新版本带 --codex-update-attempt 启动的主进程（#3823 真实命令行）
+                9236 => Some(format!(
+                    r#""{new_exe}" --codex-update-attempt=b9a731a3-c0db-40e9-9d40-a9af24dbbfb5"#
+                )),
+                // Electron renderer 子进程，必须排除
+                9237 => Some(format!(r#""{new_exe}" --type=renderer"#)),
+                // 多开隔离实例，必须排除
+                9238 => Some(format!(
+                    r#""{new_exe}" --user-data-dir=C:\Users\demo\alt --remote-debugging-port=9330"#
+                )),
+                // 权限受限读不到命令行，但路径版本已切换为新版本，应识别
+                9239 => None,
+                // 读不到命令行且仍是旧版本路径，宁漏不误，不视为更新接替
+                9240 => None,
+                _ => None,
+            },
+        );
+        assert_eq!(pids, vec![9236, 9239]);
     }
 }

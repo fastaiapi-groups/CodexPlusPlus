@@ -6,7 +6,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { CheckCircle2, Loader2, X, XCircle, Zap } from "lucide-react";
+import { CheckCircle2, Fingerprint, Loader2, X, XCircle, Zap } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import { AppSelect } from "./AppSelect";
@@ -14,6 +14,7 @@ import { maskAccountName, maskAccountText, subscriptionBlockReason, type Gateway
 import { Avatar } from "./gateway-ui";
 import { useModalShell } from "./use-modal-shell";
 import { formatProbeMs, probeHints, probeWireLabel, type ProviderProbeResult } from "./provider-test";
+import { ProviderFingerprintDialog } from "./ProviderFingerprintDialog";
 import "./ProviderFormDialog.css";
 
 type ProbeResponse = Partial<ProviderProbeResult> & { status: string; message: string };
@@ -41,19 +42,31 @@ export function ProviderTestDialog({
   onEditSubscription?: () => void;
   onClose: () => void;
 }) {
-  const subscriptionBlocked = subscriptionBlockReason(entry);
   const imageModels = (entry.imageModels ?? []).map((model) => model.toLowerCase());
   const models = entry.models.filter((model) => !imageModels.includes(model.toLowerCase()));
   if (initialModel && !models.includes(initialModel)) models.unshift(initialModel);
   const keys = entry.keys ?? [];
   const [model, setModel] = useState(initialModel ?? models[0] ?? "");
   const [key, setKey] = useState(keyId ?? CURRENT_KEY);
+  const accounts = entry.account === "chatgpt" ? entry.credentials?.filter(item => item.kind === "account") ?? [] : [];
+  const [accountId, setAccountId] = useState(accounts.find(item => item.id === "official")?.id ?? accounts[0]?.id ?? "");
+  const selected = accounts.find(item => item.id === accountId);
+  const quotaEntry = selected && selected.id !== "official"
+    ? { ...entry, quota: selected.quota, subscriptionBlockReason: undefined } : entry;
+  const subscriptionBlocked = subscriptionBlockReason(quotaEntry);
+  const canTestAudio = entry.account === "chatgpt" && model.toLowerCase() === "gpt-6.3-astra";
+  const [audio, setAudio] = useState(false);
   const [running, setRunning] = useState(false);
+  const [fingerprintOpen, setFingerprintOpen] = useState(false);
   const [result, setResult] = useState<ProviderProbeResult | null>(null);
   const [error, setError] = useState("");
   // 每次开始测试加一：取消或关掉之后回来的旧结果不再显示。
   const seq = useRef(0);
   const runningRef = useRef(false);
+  const clearResult = () => {
+    setResult(null);
+    setError("");
+  };
 
   const cancel = () => {
     seq.current += 1;
@@ -74,8 +87,8 @@ export function ProviderTestDialog({
     if (runningRef.current) void invoke("cancel_gateway_provider_test").catch(() => undefined);
   }, []);
 
-  const start = async () => {
-    if (!model || runningRef.current || subscriptionBlockReason(entry)) return;
+  const start = async (recoverRateLimit = false) => {
+    if (!model || runningRef.current || subscriptionBlockReason(quotaEntry)) return;
     const current = ++seq.current;
     runningRef.current = true;
     onStart?.();
@@ -83,7 +96,11 @@ export function ProviderTestDialog({
     setResult(null);
     setError("");
     try {
-      const response = await invoke<ProbeResponse>("test_gateway_provider", { id: entry.id, model, keyId: key || null });
+      const response = await invoke<ProbeResponse>("test_gateway_provider", {
+        id: entry.id, model, keyId: key || null, accountId: accountId || null, audio: canTestAudio && audio,
+        recoverRateLimit,
+        ...(recoverRateLimit && result?.keyId && !accountId ? { keyId: result.keyId } : {}),
+      });
       if (current !== seq.current) return;
       if (response.status === "ok") {
         const probe = response as ProviderProbeResult;
@@ -107,6 +124,20 @@ export function ProviderTestDialog({
   ];
   const usedKey = result?.keyId ? keys.find((item) => item.id === result.keyId)?.masked ?? "" : "";
   const hints = result ? probeHints(result, Boolean(entry.account)) : [];
+
+  if (fingerprintOpen) {
+    return (
+      <ProviderFingerprintDialog
+        entry={entry}
+        initialAccountId={accountId || undefined}
+        initialModel={model || undefined}
+        keyId={key || null}
+        lockModel={lockModel}
+        onClose={() => setFingerprintOpen(false)}
+        onEditSubscription={onEditSubscription}
+      />
+    );
+  }
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -135,7 +166,7 @@ export function ProviderTestDialog({
                 <AppSelect
                   ariaLabel={t("测试用的模型")}
                   disabled={running || lockModel}
-                  onChange={setModel}
+                  onChange={value => { clearResult(); setAudio(false); setModel(value); }}
                   options={models.map((item) => ({ value: item, label: item }))}
                   value={model}
                 />
@@ -146,10 +177,28 @@ export function ProviderTestDialog({
             {keys.length > 1 ? (
               <div className="pf-field">
                 <span>Key</span>
-                <AppSelect ariaLabel={t("测试用的 Key")} disabled={running} onChange={setKey} options={keyOptions} value={key} />
+                <AppSelect ariaLabel={t("测试用的 Key")} disabled={running} onChange={value => { clearResult(); setKey(value); }} options={keyOptions} value={key} />
               </div>
             ) : null}
-            <p className="pf-note">{t("按这家的协议、代理和 Key 发送，让模型只回一个词；最多等 60 秒。")}</p>
+            {accounts.length > 1 ? (
+              <div className="pf-field">
+                <span>{t("账号")}</span>
+                <AppSelect ariaLabel={t("测试用的账号")} disabled={running} value={accountId}
+                  options={accounts.map(item => ({ value: item.id, label: maskAccountName(item.label) }))}
+                  onChange={value => { clearResult(); setAccountId(value); }} />
+              </div>
+            ) : null}
+            {canTestAudio ? (
+              <div className="pf-field">
+                <span>{t("测试类型")}</span>
+                <AppSelect ariaLabel={t("测试类型")} disabled={running} value={audio ? "audio" : "text"}
+                  options={[{ value: "text", label: t("文本可用性") }, { value: "audio", label: t("音频输入") }]}
+                  onChange={value => { clearResult(); setAudio(value === "audio"); }} />
+              </div>
+            ) : null}
+            <p className="pf-note">{canTestAudio && audio
+              ? t("发送 0.5 秒合成音频，不含会话内容，可能消耗订阅额度。")
+              : t("按这家的协议、代理和 Key 发送，让模型只回一个词；最多等 60 秒。")}</p>
             {subscriptionBlocked ? <p className="pf-note" data-tone="error">{t(maskAccountText(subscriptionBlocked))}</p> : null}
           </section>
 
@@ -166,20 +215,34 @@ export function ProviderTestDialog({
             <section className="pt-result" data-state={result.ok ? "ok" : "failed"}>
               <div className="pt-status">
                 {result.ok ? <CheckCircle2 aria-hidden="true" /> : <XCircle aria-hidden="true" />}
-                <strong>{result.ok ? t("成功") : t("失败")}</strong>
+                <strong>{result.ok ? (result.audio ? t("上游接受了音频输入") : t("成功")) : t("失败")}</strong>
                 {result.httpStatus ? <code className="pt-chip">HTTP {result.httpStatus}</code> : null}
                 <span className="pt-chip">{probeWireLabel(result.wireApi)}</span>
               </div>
               <dl className="pt-metrics">
                 <div><dt>{t("首字")}</dt><dd>{formatProbeMs(result.firstTokenMs)}</dd></div>
                 <div><dt>{t("总耗时")}</dt><dd>{formatProbeMs(result.totalMs)}</dd></div>
-                <div><dt>{t("模型")}</dt><dd className="pt-mono">{result.model}</dd></div>
+                <div><dt>{t("请求模型")}</dt><dd className="pt-mono" title={result.model}>{result.model}</dd></div>
                 {usedKey ? <div><dt>Key</dt><dd className="pt-mono">{usedKey}</dd></div> : null}
               </dl>
+              <div className="pt-block">
+                <span>{t("上游报告的模型")}</span>
+                {result.reportedModels?.length
+                  ? <pre className="pt-text">{result.reportedModels.map(item => `${item.source}: ${item.model}`).join("\n")}</pre>
+                  : <small className="pf-note">{t("未提供")}</small>}
+              </div>
               {hints.length ? (
                 <ul className="pt-hints">
                   {hints.map((hint) => <li key={hint.text}>{hint.args.length ? tf(hint.text, hint.args) : t(hint.text)}</li>)}
                 </ul>
+              ) : null}
+              {result.canRecoverRateLimit && result.ok ? (
+                <div className="pt-block">
+                  <small className="pf-note">{t("会再发一次测试，可能计费。收到完整回复后，仅解除这个 Key 和模型已有的本地限流。")}</small>
+                  <Button disabled={running || Boolean(subscriptionBlocked)} onClick={() => void start(true)} size="sm" type="button" variant="outline">
+                    {t("复测并恢复此模型")}
+                  </Button>
+                </div>
               ) : null}
               {result.ok ? (
                 result.reply ? (
@@ -206,10 +269,23 @@ export function ProviderTestDialog({
             <Button onClick={() => { close(); onEditSubscription(); }} size="sm" type="button" variant="ghost">{t("设置订阅额度")}</Button>
           ) : null}
           {running ? (
-            <Button onClick={cancel} size="sm" type="button" variant="ghost">{t("取消测试")}</Button>
+            <Button onClick={cancel} size="sm" type="button" variant="secondary">{t("取消测试")}</Button>
           ) : (
-            <Button onClick={close} size="sm" type="button" variant="ghost">{t("关闭")}</Button>
+            <Button onClick={close} size="sm" type="button" variant="secondary">{t("关闭")}</Button>
           )}
+          <Button
+            disabled={running || !model}
+            onClick={() => {
+              cancel();
+              setFingerprintOpen(true);
+            }}
+            size="sm"
+            type="button"
+            variant="outline"
+          >
+            <Fingerprint className="h-3.5 w-3.5" />
+            {t("数字指纹")}
+          </Button>
           <Button disabled={running || !model || Boolean(subscriptionBlocked)} size="sm" type="submit">
             <Zap className="h-3.5 w-3.5" />
             {result || error ? t("再测一次") : t("开始测试")}

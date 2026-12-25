@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
 
-use crate::gateway::agents::catalog_core::{opencode_provider, output_limit};
+use crate::gateway::agents::catalog_core::{model_output_limit, opencode_provider, output_limit};
 use crate::gateway::agents::files::{parse_jsonc, strip_jsonc, yaml_block};
 use crate::gateway::agents::{
     AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, PreferenceKind,
@@ -474,7 +474,7 @@ fn zed_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         .iter()
         .map(|entry| {
             let window = window_of(wiring, &entry.id);
-            let output = output_limit(window);
+            let output = model_output_limit(entry, window);
             json!({
                 "name": entry.id,
                 "display_name": entry.display_name,
@@ -686,8 +686,10 @@ fn vscode_group(wiring: &Wiring, vendor: &str) -> Value {
         .iter()
         .map(|entry| {
             let window = window_of(wiring, &entry.id);
-            // VS Code 把输出预算从窗口里扣掉，留足提示词的空间。
-            let output = (window / 4).clamp(1, 8_192);
+            // VS Code 把输出预算从窗口里扣掉，留足提示词的空间；显式配置了最大输出则优先用配置值。
+            let output = entry
+                .max_output_tokens
+                .unwrap_or_else(|| (window / 4).clamp(1, 8_192));
             let mut model = json!({
                 "id": entry.id,
                 "name": entry.display_name,
@@ -818,26 +820,26 @@ fn vscode_write(
 
 pub const VSCODE: AgentSpec = AgentSpec {
     id: "vscode",
-    preferences: Preferences::VSCODE,
+    preferences: Preferences::VSCODE_CHAT,
     name: "VS Code Chat",
     binary: "code",
     wire: AgentWire::Chat,
     detect: |env| vscode_user(env, &STABLE).is_dir() || env.has_binary("code"),
     config_path: |env| vscode_user(env, &STABLE).join("chatLanguageModels.json"),
     write: |env, wiring, set| vscode_write(env, &STABLE, wiring, set),
-    hint: "在 Chat 的模型选择器里选 codexplus 分组下的模型（需 VS Code 1.122+）；没出现时执行 Developer: Reload Window",
+    hint: "在本机 Copilot 框架的 Chat 中选 codexplus 分组（需 VS Code 1.122+）。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。",
 };
 
 pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
     id: "vscode-insiders",
-    preferences: Preferences::VSCODE,
+    preferences: Preferences::VSCODE_CHAT,
     name: "VS Code Insiders Chat",
     binary: "code-insiders",
     wire: AgentWire::Chat,
     detect: |env| vscode_user(env, &INSIDERS).is_dir() || env.has_binary("code-insiders"),
     config_path: |env| vscode_user(env, &INSIDERS).join("chatLanguageModels.json"),
     write: |env, wiring, set| vscode_write(env, &INSIDERS, wiring, set),
-    hint: "在 Chat 的模型选择器里选 codexplus 分组下的模型；没出现时执行 Developer: Reload Window",
+    hint: "在本机 Copilot 框架的 Chat 中选 codexplus 分组。没出现时执行 Developer: Reload Window。Claude 和 Codex 框架需各自配置模型与登录。",
 };
 
 pub const VSCODIUM: AgentSpec = AgentSpec {
@@ -884,6 +886,12 @@ fn zoo_installed(env: &AgentEnv) -> bool {
 fn zoo_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Result<()> {
     let model = &wiring.default_model;
     let window = window_of(wiring, model);
+    let max_output = wiring
+        .models
+        .iter()
+        .find(|entry| entry.id == *model)
+        .and_then(|entry| entry.max_output_tokens)
+        .unwrap_or_else(|| output_limit(window));
     let import = zoo_import_path(env);
     set.json(&import)?.insert(
         "providerProfiles".to_string(),
@@ -899,7 +907,7 @@ fn zoo_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
                     "openAiStreamingEnabled": true,
                     "openAiCustomModelInfo": {
                         "contextWindow": window,
-                        "maxTokens": output_limit(window),
+                        "maxTokens": max_output,
                         "supportsImages": false,
                         "supportsPromptCache": false,
                     },
@@ -1054,7 +1062,9 @@ fn copilot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
                 "modelCapabilities": {
                     "name": entry.display_name,
                     "maxInputTokens": window,
-                    "maxOutputTokens": (window / 4).clamp(1, 16_000),
+                    "maxOutputTokens": entry
+                        .max_output_tokens
+                        .unwrap_or_else(|| (window / 4).clamp(1, 16_000)),
                     "toolCalling": true,
                     "vision": false,
                 },
@@ -1101,7 +1111,9 @@ fn pencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
                 "input": ["text"],
                 "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
                 "contextWindow": window,
-                "maxTokens": (window / 4).clamp(1, 16_384),
+                "maxTokens": entry
+                    .max_output_tokens
+                    .unwrap_or_else(|| (window / 4).clamp(1, 16_384)),
                 "compat": {},
             })
         })
@@ -2036,6 +2048,8 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["name"], "mine");
         assert_eq!(list[1]["name"], "codexplus");
+        assert_eq!(list[1]["vendor"], "customendpoint");
+        assert_eq!(list[1]["apiType"], "chat-completions");
         // VS Code 自己写进分组的设置保留。
         assert_eq!(list[1]["settings"]["x"], 1);
         assert_eq!(
@@ -2083,6 +2097,26 @@ mod tests {
             "cpx-gw-vscodium-1"
         );
         assert!(group["models"][0].get("contextWindow").is_none());
+    }
+
+    #[test]
+    fn vscode_harnesses_are_configured_separately() {
+        for spec in [&VSCODE, &VSCODE_INSIDERS] {
+            let temp = tempfile::tempdir().unwrap();
+            let env = AgentEnv::at(temp.path());
+            let files = connect(spec, &env, spec.id);
+            let root = (spec.config_path)(&env);
+            let models = json_of(&files[&root]);
+            assert_eq!(models[0]["vendor"], "customendpoint");
+            assert_eq!(models[0]["apiType"], "chat-completions");
+            let settings = json_of(&files[&root.with_file_name("settings.json")]);
+            assert_eq!(settings.as_object().unwrap().len(), 1);
+            assert!(settings.get("chat.defaultModel").is_some());
+            assert_eq!(files.len(), 2);
+            for harness in ["Copilot", "Claude", "Codex"] {
+                assert!(spec.hint.contains(harness));
+            }
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { t, tf } from "./i18n";
 import { AppSelect } from "./AppSelect";
 import { maskAccountName, type GatewayPoolEntry } from "./gateway-model";
-import { modelMetadataKey, parseModelMetadataMap } from "./model-metadata";
+import { modelMetadataKey, modelToolMode, parseModelMetadataMap, setModelToolMode, type ModelToolMode } from "./model-metadata";
 import {
   REASONING_LEVELS,
   normalizeReasoningLevels,
@@ -175,6 +175,23 @@ export function ProviderReasoningDialog({
             </button>
           ))}
         </div>
+        {entry.protocol === "responses" ? (
+          <div className="pf-tool-mode">
+            <span>{t("工具模式")}</span>
+            <AppSelect
+              label={t("工具模式")}
+              menuWidth={225}
+              onChange={(next) => setMetadata((current) => setModelToolMode(current, model, next as ModelToolMode))}
+              options={[
+                { value: "inherit", label: t("默认") },
+                { value: "direct", label: t("直接调用") },
+                { value: "code_mode_only", label: "Code Mode", hint: t("上游需支持 exec 工具") },
+              ]}
+              size="sm"
+              value={modelToolMode(override)}
+            />
+          </div>
+        ) : null}
         <ModelReasoningVerify
           levels={state.levels}
           mode={mode}
@@ -246,7 +263,7 @@ export function ProviderReasoningDialog({
 
         <footer className="pf-foot">
           <span className="pf-error" />
-          <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
           <Button disabled={busy} size="sm" type="submit">{busy ? t("保存中") : t("保存")}</Button>
         </footer>
       </form>

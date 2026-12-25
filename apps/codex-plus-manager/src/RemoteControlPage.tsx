@@ -22,7 +22,7 @@ export type RemoteDevice = {
   lastAddress?: string | null;
 };
 
-export type TunnelMode = "quick" | "named";
+export type TunnelMode = "quick" | "named" | "opentunnel";
 
 export type RemoteTunnelStatus = {
   enabled: boolean;
@@ -59,7 +59,7 @@ export type RemoteControlStatus = {
     code: string;
     role: DeviceRole;
     expiresAt: number;
-    links: { address: string; kind: "lan" | "tailscale" | "cloudflare"; url: string; qrSvg?: string | null }[];
+    links: { address: string; kind: "lan" | "tailscale" | "cloudflare" | "opentunnel"; url: string; qrSvg?: string | null }[];
   } | null;
   devices?: RemoteDevice[];
 };
@@ -176,6 +176,8 @@ export function RemoteControlPage({ running, pending, onConnect }: {
   usePolling(checkBackend, 10000, { enabled: !!status?.running && !pending });
   const pairing = status?.pairing ?? null;
   const tunnel = status?.tunnel;
+  const openTunnel = tunnel?.mode === "opentunnel";
+  const tunnelProvider = openTunnel ? "OpenTunnel" : "Cloudflare";
   usePolling(async () => {
     const next = await remoteControlRequest("status");
     setStatus((current) => keepIfSame(current, next));
@@ -259,10 +261,12 @@ export function RemoteControlPage({ running, pending, onConnect }: {
       return;
     }
     const confirmed = await appConfirm(
-      t("开启后将通过 Cloudflare Tunnel 创建公网 HTTPS 入口（首次启用会自动下载 cloudflared）。只有配对过的设备才能访问；流量经由 Cloudflare 转发。"),
+      openTunnel
+        ? t("使用内置 OpenTunnel 创建公网 HTTPS 入口。域名会出现在公开的证书透明度日志中，任何人都能打开配对页。TLS 在本机终止，只有配对设备能访问会话。关闭后保留本机身份和地址。")
+        : t("开启后将通过 Cloudflare Tunnel 创建公网 HTTPS 入口（首次启用会自动下载 cloudflared）。只有配对过的设备才能访问；流量经由 Cloudflare 转发。"),
       { title: t("开启 Web 外出连接？"), confirmText: t("启用") },
     );
-    if (confirmed) void run("enableTunnel");
+    if (confirmed) void run("enableTunnel", { mode: tunnel?.mode ?? "quick" });
   };
   const saveNamedTunnel = async () => {
     const payload: Record<string, string | boolean> = {
@@ -293,7 +297,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
   return (
     <div className="remote-control-page cx-page">
       {error || status?.error || lan?.error || tunnel?.error ? (
-        <div role="alert"><CxBanner icon={<AlertTriangle />} title={error ?? status?.error ?? lan?.error ?? tunnel?.error ?? ""} tone="warn" /></div>
+        <div role="alert"><CxBanner icon={<AlertTriangle />} title={error ?? status?.error ?? lan?.error ?? (tunnel?.error ? t(tunnel.error) : "")} tone="warn" /></div>
       ) : null}
       {notice ? <div role="status"><CxBanner icon={<Smartphone />} title={notice} tone="ok" /></div> : null}
       <CxSection title={t("访问设置")} aside={status?.enabled ? (
@@ -323,7 +327,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
               {backend === "desktop" ? t("桌面原生") : backend === "follower" ? t("旧版跟随") : t("后台执行")}
             </CxBadge>}
           >
-            {backend === "background" && <button className="mg-button" type="button" disabled={busy || pending} onClick={() => void connect()}>
+            {backend === "background" && <button className="cx-secondary" type="button" disabled={busy || pending} onClick={() => void connect()}>
               {running ? t("重启并连接") : t("启动 Codex")}
             </button>}
           </CxRow>}
@@ -346,10 +350,10 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                 <span className="remote-local-only">{t("仅供这台电脑使用。链接含访问令牌，请勿分享。")}</span></>}
               tooltip={t("链接里带着访问令牌，拿到链接就能操控 Codex，不要发给别人。")}
             >
-              <button className="mg-button" type="button" onClick={() => void copyValue("local", url)}>
+              <button className="cx-secondary" type="button" onClick={() => void copyValue("local", url)}>
                 {copiedKey === "local" ? <Check size={14} /> : <Copy size={14} />}{copiedKey === "local" ? t("已复制") : t("复制")}
               </button>
-              <button className="mg-button" type="button" onClick={() => void openInBrowser()}>
+              <button className="cx-secondary" type="button" onClick={() => void openInBrowser()}>
                 <ExternalLink size={14} />{t("在浏览器打开")}
               </button>
             </CxRow>
@@ -359,7 +363,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
               title={t("更换本机令牌")}
               detail={t("本机旧链接会立即失效，已配对设备无需重新配对。")}
             >
-              <button className="mg-button" type="button" disabled={busy} onClick={() => void resetToken()}>
+              <button className="cx-secondary" type="button" disabled={busy} onClick={() => void resetToken()}>
                 <KeyRound size={14} />{t("更换")}
               </button>
             </CxRow>
@@ -421,7 +425,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                       detail={<code className="remote-control-fingerprint" style={{ whiteSpace: "normal", overflowWrap: "anywhere", wordBreak: "break-all" }}>{lan.fingerprint}</code>}
                       tooltip={t("证书是这台电脑自己签的，手机第一次打开会提示不受信任。可以在浏览器的证书详情里核对这串指纹，一致再继续访问。")}
                     >
-                      <button className="mg-button" type="button" onClick={() => void copyValue("fingerprint", lan.fingerprint ?? "")}>
+                      <button className="cx-secondary" type="button" onClick={() => void copyValue("fingerprint", lan.fingerprint ?? "")}>
                         {copiedKey === "fingerprint" ? <Check size={14} /> : <Copy size={14} />}{copiedKey === "fingerprint" ? t("已复制") : t("复制")}
                       </button>
                     </CxRow>
@@ -448,12 +452,14 @@ export function RemoteControlPage({ running, pending, onConnect }: {
             <details className="cx-set-disclosure" open={tunnel?.enabled || undefined}>
               <summary>
                 {t("浏览器跨网")}
-                <span className="cx-set-summary-hint">Cloudflare Tunnel</span>
+                <span className="cx-set-summary-hint">{openTunnel ? "OpenTunnel" : "Cloudflare Tunnel"}</span>
                 {tunnel?.enabled && <CxBadge tone={tunnel.online ? "ok" : "warn"}>{tunnel.online ? t("公网已就绪") : t("未连接")}</CxBadge>}
               </summary>
               <CxRow
                 title={t("开启公网隧道")}
-                detail={t("经 Cloudflare Tunnel 提供公网 HTTPS 入口，手机浏览器切流量也能直接打开、免自签名证书警告。仅允许已配对设备访问。")}
+                detail={openTunnel
+                  ? t("内置官方 Rust 客户端，无需下载外部程序。切换隧道服务后需要重新开启。")
+                  : t("经 Cloudflare Tunnel 提供公网 HTTPS 入口，手机浏览器切流量也能直接打开、免自签名证书警告。仅允许已配对设备访问。")}
                 badges={
                   tunnel?.enabled ? (
                     <CxBadge tone={tunnel.online ? "ok" : tunnel.phase === "error" ? "warn" : "neutral"}>
@@ -478,7 +484,11 @@ export function RemoteControlPage({ running, pending, onConnect }: {
               </CxRow>
               <CxRow
                 title={t("连接方式")}
-                detail={tunnel?.mode === "named" ? t("使用自己的 Cloudflare 隧道 Token，重启地址不变") : t("无需账号或域名，每次重连会更换临时地址")}
+                detail={openTunnel
+                  ? t("使用本机隧道身份，重启后复用同一域名")
+                  : tunnel?.mode === "named"
+                    ? t("使用自己的 Cloudflare 隧道 Token，重启地址不变")
+                    : t("无需账号或域名，每次重连会更换临时地址")}
               >
                 <AppSelect<TunnelMode>
                   size="sm"
@@ -489,9 +499,12 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                   options={[
                     { value: "quick", label: t("快速连接（临时域名）"), hint: t("无需账号或域名，每次重连会更换临时地址") },
                     { value: "named", label: t("固定域名（自备隧道）"), hint: t("使用自己的 Cloudflare 隧道 Token，重启地址不变") },
+                    { value: "opentunnel", label: t("OpenTunnel（实验性）"), hint: t("使用本机隧道身份，重启后复用同一域名") },
                   ]}
                   onChange={(mode) => {
-                    void run("configureTunnel", { mode, ...(mode === "named" && !tunnel?.hasToken ? { enabled: false } : {}) });
+                    const changeProvider = (mode === "opentunnel") !== openTunnel;
+                    const disable = changeProvider || (mode === "named" && !tunnel?.hasToken);
+                    void run("configureTunnel", { mode, ...(disable ? { enabled: false } : {}) });
                   }}
                 />
               </CxRow>
@@ -522,7 +535,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                           placeholder={tunnel.hasToken ? t("已保存，留空保留") : t("粘贴 Cloudflare Tunnel Token 或安装命令")}
                           style={{ minWidth: 240, flex: "1 1 240px" }}
                         />
-                        <button className="mg-button" type="button" disabled={busy} onClick={() => void saveNamedTunnel()}>
+                        <button className="cx-secondary" type="button" disabled={busy} onClick={() => void saveNamedTunnel()}>
                           {t("保存配置")}
                         </button>
                       </div>
@@ -537,7 +550,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                     <span className="remote-control-addresses" style={{ whiteSpace: "normal" }}>
                       <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <code>{tunnel.publicUrl}</code>
-                        <CxBadge tone="ok">Cloudflare</CxBadge>
+                        <CxBadge tone="ok">{tunnelProvider}</CxBadge>
                         <button
                           aria-label={tf("复制地址 {0}", [tunnel.publicUrl])}
                           className="cx-secondary"
@@ -588,18 +601,25 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                         {t("配对码")} <strong className="remote-control-code">{pairing.code}</strong>
                         {" · "}{roleLabels[pairing.role]()}{" · "}{`${Math.floor(secondsLeft / 60)}:${String(secondsLeft % 60).padStart(2, "0")}`}
                       </span>
-                      <button className="mg-button" type="button" onClick={() => { setPairingExpired(false); void run("cancelPairing"); }}>
+                      <button className="cx-secondary" type="button" onClick={() => { setPairingExpired(false); void run("cancelPairing"); }}>
                         <X size={14} />{t("取消")}
                       </button>
                     </div>
                     <div className="remote-control-qrs">
                       {pairing.links.map((link) => (
                         <figure key={link.url}>
-                          {link.qrSvg ? <div aria-label={tf("{0} 配对二维码", [link.address])} className="remote-control-qr" dangerouslySetInnerHTML={{ __html: link.qrSvg }} role="img" /> : null}
+                          {link.qrSvg ? (
+                            <div className="remote-control-qr">
+                              <img
+                                alt={tf("{0} 配对二维码", [link.address])}
+                                src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(link.qrSvg)}`}
+                              />
+                            </div>
+                          ) : null}
                           <figcaption>
-                            {link.kind === "cloudflare" ? "Cloudflare" : link.kind === "tailscale" ? "Tailscale" : t("局域网")} · <code>{link.address}</code>
+                            {link.kind === "opentunnel" ? "OpenTunnel" : link.kind === "cloudflare" ? "Cloudflare" : link.kind === "tailscale" ? "Tailscale" : t("局域网")} · <code>{link.address}</code>
                           </figcaption>
-                          <button className="mg-button" type="button" onClick={() => void copyValue(`pair:${link.address}`, link.url)}>
+                          <button className="cx-secondary" type="button" onClick={() => void copyValue(`pair:${link.address}`, link.url)}>
                             {copiedKey === `pair:${link.address}` ? <Check size={14} /> : <Copy size={14} />}
                             {copiedKey === `pair:${link.address}` ? t("已复制") : t("复制一次性配对链接")}
                           </button>
@@ -643,7 +663,7 @@ export function RemoteControlPage({ running, pending, onConnect }: {
                   : tf("最近活动 {0}", [relativeTime(device.lastSeenAt)])}
               >
                 <RoleSelect value={device.role} disabled={busy} onChange={(role) => void run("setDeviceRole", { id: device.id, role })} />
-                <button className="mg-button" type="button" disabled={busy} onClick={() => void revoke(device)}>
+                <button className="cx-secondary" type="button" disabled={busy} onClick={() => void revoke(device)}>
                   <Trash2 size={14} />{t("移除")}
                 </button>
               </CxRow>

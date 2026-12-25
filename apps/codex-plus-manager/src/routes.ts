@@ -98,7 +98,7 @@ export const routes: Array<{ id: Route; label: string; icon: LucideIcon; tool?: 
   { id: "computerUse", get label() { return t("Computer Use"); }, icon: MousePointerClick },
   // 远程控制：在浏览器或手机上操控 Codex 的会话。和「微信连接」同是「在手机上用 Codex」，挂在侧栏 Codex 下面、紧跟微信连接。
   { id: "remoteControl", get label() { return t("远程控制"); }, icon: Smartphone, tool: "codex" },
-  // 总览独立在主侧栏入口（实时拓扑与最近请求）；本地服务页内保留两个页签（服务与接入、路由，见 localServiceRoutes）。
+  // 本地服务一页三个页签：总览（实时拓扑与最近请求）、服务与接入、路由，见 localServiceRoutes。
   // 供应商统一在各 Agent 自己的页面管理，服务设置已并入「服务与接入」；`gatewayProviders` / `gatewaySettings` 仍保留以兼容拓展与旧深链。
   { id: "hub", get label() { return t("本地服务总览"); }, icon: LayoutDashboard },
   { id: "gatewayProviders", get label() { return t("共享供应商"); }, icon: Server },
@@ -144,9 +144,9 @@ export const lastAgentRoute = new Map<string, Route>();
  * 所以和「工具与提示词」一样是侧栏第一组里的一项，而不是重复出现在每个 Agent 的页面里。
  */
 export const globalNavigationRoutes: Route[] = ["overview", "apiGuide", "feedback", "manual", "home", "extension", "hub", "gatewayProviders", "gateway", "gatewayRouting", "gatewayUsage", "gatewaySettings", "requestLog", "sessions", "context", "skills", "prompts", "computerUse", "agentCollaboration", "agentCache", "settings"];
-/** 本地服务的几页：⌘K 里的顺序（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
+/** 本地服务的几页：⌘K 里的顺序，和页签一致（供应商在各 Agent 页管理，服务设置已并入「服务与接入」）。 */
 // 「用量」并进全局管理：统计（gatewayUsage）与请求日志（requestLog）是同一页的两个页签。
-export const gatewayNavigationRoutes: Route[] = ["gateway", "gatewayRouting"];
+export const gatewayNavigationRoutes: Route[] = ["hub", "gateway", "gatewayRouting"];
 /** ⌘K「全局管理」分组：用量、会话、MCP、Skills、提示词、Computer Use。万物皆拓展按 Agent 拆开，在各 Agent 的页面里。 */
 export const managementNavigationRoutes: Route[] = ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"];
 /** 侧栏里同一个入口的别名路由：请求日志是「用量」页的第二个页签。 */
@@ -216,8 +216,8 @@ export const agentEntryRoute = (toolId: ToolId) => {
 
 /** 进入设置模式的路由：侧栏切成设置目录。 */
 export const settingsModeRoutes = new Set<Route>(["settings", "agentSettings", "agentCache", "agentCollaboration"]);
-/** 「本地服务」一页的两个页签（服务与接入、路由），侧栏里只有一个「本地服务」入口；旧的设置路由也算这一页。 */
-export const localServiceRoutes: Route[] = ["gateway", "gatewayRouting"];
+/** 「本地服务」一页的三个页签（总览、服务与接入、路由），侧栏里只有一个「本地服务」入口；旧的设置路由也算这一页。 */
+export const localServiceRoutes: Route[] = ["hub", "gateway", "gatewayRouting"];
 export const isLocalServiceRoute = (route: Route) => route === "gatewaySettings" || localServiceRoutes.includes(route);
 /** 「工具与提示词」一页：三个胶囊切换（MCP / Skills / 提示词）。万物皆拓展在各 Agent 的页签里，不放在这里。 */
 export const customizeRoutes: Route[] = ["context", "skills", "prompts"];
@@ -252,7 +252,7 @@ export function routeSubtitle(route: Route) {
     claudeExtensions: t("Claude Desktop 的拓展：往 Claude 页面加的页面扩展，以及 Code 会话里的按钮和工具"),
     pluginMarket: t("Codex 官方插件目录：检索插件，按需下载并安装到 Codex"),
     agentCache: t("扫描 Codex、Claude 与 Codex++ 的已知缓存目录，由你选择清理项目。"),
-    agentCollaboration: t("连接 Codex、DeepSeek Harness、Claude Code 与 Google Antigravity，派发任务并查看结果。"),
+    agentCollaboration: t("连接 Codex、DeepSeek Harness、Claude Code、Google Antigravity、WorkBuddy Code 与 TRAE CLI，派发任务并查看结果。"),
     computerUse: t("复用 ChatGPT.app 的 Computer Use 与 Chrome 控制，通过 MCP 接给 Claude Code、BaoCode、Antigravity、Claude Desktop、DeepSeek Harness、ZCode、WorkBuddy 与 Devin。"),
     remoteControl: t("在浏览器里查看和操控 Codex 桌面的会话：发消息、停止、审批命令、回答提问"),
     hub: t("任意 Agent 经 Codex++ 接入任意供应商：谁在用、走哪家、是否健康，一屏看全"),

@@ -16,6 +16,7 @@ function runtime(firstRead?: Promise<any>, active = true) {
     turns: 1, ephemeral: false, failResume: false, changeDuringResume: false, changeDuringStart: false,
     readFailure: "", preflightFailure: "", pendingDuringRead: false, failUnsubscribe: false, missingMode: false,
     waitingRead: null as Promise<any> | null, failAfterResume: false,
+    perModelContext: false,
   };
   const window = {} as any;
   const notices: string[] = [];
@@ -31,10 +32,18 @@ function runtime(firstRead?: Promise<any>, active = true) {
   const api = new Function("window", "codexRemoteSessionActiveProfile",
     "postJson", "codexAppServerPreparationTimeoutMs", "codexBridgePreparationReadTimeoutMs",
     "sendCodexPlusDiagnostic", "showToast",
+    "codexPerModelContextEnabled", "codexThreadRuntimeContext", "codexThreadContextConfig",
     `${readFragment}\n${fragment}\nreturn { reconnect: prepareCodexGatewayReconnect, baseline: initializeCodexGatewayBaseline,
       noteStart: noteCodexGatewayThreadStart };`)(
     window, profile, bridge, 30, 30, (name: string) => diagnostics.push(name),
-    (message: string) => notices.push(message));
+    (message: string) => notices.push(message),
+    () => state.perModelContext,
+    async () => ({
+      model: "chosen",
+      config: { model_context_window: 500000, model_auto_compact_token_limit: 450000 },
+      signature: '["native",500000,450000]',
+    }),
+    (config: any, context: any) => ({ thread_unload_delay_secs: 0, ...config, ...context.config }));
   const baseline = api.baseline(active);
   const client = {
     async getConversation() {
@@ -367,6 +376,66 @@ describe("gateway reconnect on the next turn", () => {
     assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
     env.state.preflightFailure = "thread/read";
     await assert.rejects(env.run(), /正在检查连接/);
+  });
+
+  it("includes per-model context config and zero unload delay on gateway reconnect resume (#3837)", async () => {
+    const env = runtime();
+    await env.baseline;
+    env.state.perModelContext = true;
+    env.state.generation = "two";
+    await env.run();
+    const resumeCall = env.calls.find((call) => call.method === "thread/resume");
+    assert.ok(resumeCall);
+    assert.equal(resumeCall.params.config?.thread_unload_delay_secs, 0);
+    assert.equal(resumeCall.params.config?.model_context_window, 500000);
+    assert.equal(resumeCall.params.config?.model_auto_compact_token_limit, 450000);
+    assert.equal(resumeCall.params.config?.model_reasoning_effort, "high");
+  });
+
+  it("restores subscription before rejecting when gateway reconnect unload times out (#3915)", async () => {
+    let now = 1000;
+    const calls: { method: string; params: any }[] = [];
+    let generation = "one";
+    const stuckSend = async (method: string, params: any) => {
+      calls.push({ method, params });
+      if (method === "thread/read") {
+        return { thread: { status: { type: "idle" }, modelProvider: "custom", model: "saved", ephemeral: false } };
+      }
+      if (method === "config/read") return { config: { model_provider: "custom" } };
+      if (method === "thread/turns/list") return { data: [{}] };
+      if (method === "thread/unsubscribe") return {};
+      if (method === "thread/resume") return { modelProvider: "custom", thread: { status: { type: "idle" } } };
+      throw new Error(`Unexpected method: ${method}`);
+    };
+    const window: any = {};
+    const api = new Function("window", "codexRemoteSessionActiveProfile",
+      "postJson", "codexAppServerPreparationTimeoutMs", "codexBridgePreparationReadTimeoutMs",
+      "sendCodexPlusDiagnostic", "showToast", "Date", "setTimeout", "clearTimeout",
+      `${readFragment}\n${fragment}\nreturn { reconnect: prepareCodexGatewayReconnect, baseline: initializeCodexGatewayBaseline };`)(
+      window,
+      () => ({ id: "codex-plus-gateway" }),
+      async () => ({ status: "ok", active: true, generation }),
+      30, 30, () => {}, () => {},
+      { now: () => now },
+      (cb: () => void, ms: number) => {
+        if (ms >= 100000) return 0; // 不提前触发外层 120s 准备超时
+        now += ms;
+        cb();
+        return 1;
+      },
+      () => {},
+    );
+    await api.baseline(true);
+    generation = "two";
+    await assert.rejects(
+      api.reconnect("turn/start", { threadId: "thread", model: "chosen", effort: "high" }, "local", stuckSend, null),
+      /会话仍被占用/,
+    );
+    assert.deepEqual(
+      calls.filter((item) => item.method === "thread/resume").at(-1),
+      { method: "thread/resume", params: { threadId: "thread", excludeTurns: true } },
+      "must re-subscribe before rejecting gateway reconnect timeout",
+    );
   });
 });
 

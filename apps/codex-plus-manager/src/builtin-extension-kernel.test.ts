@@ -25,7 +25,8 @@ function harness(windowState: Record<string, unknown> = {}) {
   const handles: Array<{ id: string; dispose(): void }> = [];
   const known: Record<string, unknown> = {
     window: { __codexPlusBuiltinExtensionState: { disabled: [], replacedBy: {} }, ...windowState },
-    document: { id: "document" },
+    document: { id: "document", querySelectorAll: () => [] },
+    ensureCodexPlusScopedStyle: () => ({ remove() {} }),
     codexPlusServices: services,
     codexPlusProvideService: (name: string, value: unknown, owner: string) => services.set(name, { value, owner }),
     codexPlusMarkExtensionFailure: (key: string, message: string) => calls.push(`fail:${key}:${message}`),
@@ -65,6 +66,8 @@ function harness(windowState: Record<string, unknown> = {}) {
     },
     refreshDreamSkin: () => calls.push("dream:refresh"),
     syncCodexPlusCapacityAutoRetry: () => calls.push("capacity:sync"),
+    syncCodexPlusQuotaAutoContinue: () => calls.push("quota:sync"),
+    quotaAutoContinueController: { dispose: () => calls.push("quota:dispose") },
     syncWeixinDesktopThreads: async () => { calls.push("weixin:sync"); },
     codexPlusSettings: () => ({ conversationView: false }),
   };
@@ -127,14 +130,15 @@ test("读到设置后由内置拓展经 settings/loaded 自己刷新；停用后
   api.sync();
   calls.length = 0;
   emit("settings/loaded", { reason: "heartbeat" });
-  for (const call of ["dream:refresh", "capacity:sync", "weixin:sync"]) assert.ok(calls.includes(call), call);
-  (known.window as any).__codexPlusBuiltinExtensionState = { disabled: ["weixin-desktop-sync", "capacity-auto-retry"], replacedBy: {} };
+  for (const call of ["dream:refresh", "capacity:sync", "quota:sync", "weixin:sync"]) assert.ok(calls.includes(call), call);
+  (known.window as any).__codexPlusBuiltinExtensionState = { disabled: ["weixin-desktop-sync", "capacity-auto-retry", "quota-auto-continue"], replacedBy: {} };
   api.sync();
   assert.ok(calls.includes("capacity:sync"), "卸下时同步一次，让定时器按停用清掉");
+  assert.ok(calls.includes("quota:sync") && calls.includes("quota:dispose"), "停用额度自动继续时立即停轮询并清理");
   calls.length = 0;
   emit("settings/loaded", { reason: "heartbeat" });
   assert.ok(calls.includes("dream:refresh"));
-  assert.ok(!calls.includes("weixin:sync") && !calls.includes("capacity:sync"), "停用的内置拓展不再收到设置事件");
+  assert.ok(!calls.includes("weixin:sync") && !calls.includes("capacity:sync") && !calls.includes("quota:sync"), "停用的内置拓展不再收到设置事件");
 });
 
 test("侧聊保存挂在公开的 codex/exchange 中间件上，粘贴修复的监听随拓展装卸", async () => {
@@ -315,4 +319,23 @@ test("会话行操作在后端设置返回前不按默认值抢先注册，后�
   (known.window as any).__codexPlusBuiltinExtensionState = { disabled: [], replacedBy: {} };
   api.sync();
   assert.equal(rowActionEvents.filter((e) => e === "register:markdown-export").length, 2, "设置已就绪时热重载内置拓展立即注册");
+});
+
+test("未安装皮肤时不登记扫描，卸载后撤销刷新与心跳，不影响其他拓展 (#3825)", () => {
+  for (const installed of [false, true]) {
+    (globalThis as any).__codexPlusScanSteps = undefined;
+    (globalThis as any).__codexPlusBuiltinInactive = undefined;
+    const { api, known, calls, emit, stepOwners } = harness();
+    if (!installed) known.refreshDreamSkin = undefined;
+    api.sync();
+    assert.equal(stepOwners().has("builtin:dream-skin"), installed);
+    known.codexPlusBackendSettings = { codexAppDreamSkinInstalled: false, codexAppDreamSkinEnabled: false };
+    emit("settings/loaded", { reason: "heartbeat" });
+    calls.length = 0;
+    api.runSteps();
+    emit("settings/loaded", { reason: "heartbeat" });
+    assert.equal(stepOwners().has("builtin:dream-skin"), false);
+    assert.ok(!calls.includes("dream:refresh"));
+    assert.ok(stepOwners().size > 0);
+  }
 });

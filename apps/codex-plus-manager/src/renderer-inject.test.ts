@@ -294,6 +294,20 @@ describe("session more menu lifecycle", () => {
 });
 
 describe("session row action buttons", () => {
+  it("can disable the idle icon style without removing hover or keyboard actions (#3858)", () => {
+    const idleIcons = /\.codex-session-action-inner \{\s*visibility: hidden;/;
+    assert.match(installRendererStyle()[0].textContent ?? "", idleIcons);
+    const css = installRendererStyle(false)[0].textContent ?? "";
+    assert.doesNotMatch(css, idleIcons);
+    assert.match(css, /:focus-within,\s*\[data-codex-delete-row="true"\]:hover [^\n]+ \{\s*opacity: 1;/);
+  });
+
+  it("only skips painting idle icons, preserving hover, focus and the open menu (#3858)", async () => {
+    const style = await readFile(new URL("../../../assets/inject/renderer-inject/10-style.js", import.meta.url), "utf8");
+    assert.match(style, /:not\(:hover\):not\(:focus-within\):not\(\.codex-session-more-open\)[^\n]+\.codex-session-action-inner \{\s*visibility: hidden;/);
+    assert.match(style, /actionGroupClass\}:focus-within,\s*\[data-codex-delete-row="true"\]:hover [^\n]+ \{\s*opacity: 1;/);
+  });
+
   // 只够 attachButton 用的极简 DOM：支持复合简单选择器（tag / .class / [attr] / [attr="v"]）
   // 和逗号并列，不支持后代组合符。innerHTML 只识别本模块会写入的两种结构。
   class FakeElement {
@@ -703,7 +717,7 @@ it("only reveals floating-panel content after the shell has settled open", async
   }
 });
 
-function installRendererStyle() {
+function installRendererStyle(sidebarOptimization?: boolean) {
   const source = rendererSource("installStyle");
   const values = rendererSource("styleId", "codexDeleteStyleVersion",
     ...Array.from(source.matchAll(/\$\{([A-Za-z_$][A-Za-z0-9_$]*)/g), ([, name]) => name));
@@ -721,9 +735,8 @@ function installRendererStyle() {
       },
     },
   };
-  const install = new Function("document", `${values}\n${source}\ninstallStyle();`) as (documentValue: typeof document) => void;
-
-  install(document);
+  const install = new Function("document", "window", `${values}\n${source}\ninstallStyle();`);
+  install(document, { __CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__: sidebarOptimization });
   return appended;
 }
 
@@ -941,6 +954,8 @@ describe("renderer injection header compatibility", () => {
   it("mounts mutually exclusive rail and legacy entries and strips native selection and peek attributes", () => {
     const entries = new Map<string, NavNode>();
     class NavNode {
+      className = "";
+      getAttributeNames() { return [...this.attrs.keys()]; }
       id = "";
       dataset: Record<string, string> = {};
       attrs = new Map<string, string>();
@@ -964,7 +979,8 @@ describe("renderer injection header compatibility", () => {
     }
     const rail = new NavNode(), sidebar = new NavNode(), plugin = new NavNode(), other = new NavNode();
     rail.setAttribute("data-app-navigation-rail", "");
-    for (const name of ["data-sidebar-destination", "aria-current", "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "title"]) plugin.setAttribute(name, "native");
+    for (const name of ["data-sidebar-destination", "aria-current", "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "title",
+      "id", "data-testid", "data-sidebar-cycle-item", "data-app-action-sidebar-project-create"]) plugin.setAttribute(name, "native");
     plugin.setAttribute("aria-label", "Plugins");
     plugin.parentElement = new NavNode();
     other.setAttribute("aria-label", "New chat");
@@ -982,13 +998,13 @@ describe("renderer injection header compatibility", () => {
     const events: unknown[] = [];
     const api = new Function("document", "HTMLElement", "events", "template", `
       ${rendererSource("installCodexPlusNavigationEntries", "installCodexPlusRailNavigation", "installCodexPlusSidebarNavigation",
-        "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton",
+        "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton", "codexPlusNavEntryReusable",
         "codexPlusPageIcons", "codexPlusNavEntrySpecs", "createCodexPlusSidebarButton", "codexPlusDefaultExtensionIconPath", "codexPlusFoldedPages",
         "setCodexPlusSidebarNavActive", "codexPlusRailSelector", "codexPlusMenuId", "codexPlusPageClass", "selectors", "codexPlusSidebarNavId",
         "codexPlusRailPluginMarketId", "codexPlusSidebarPluginMarketId", "codexPlusRailNavId", "codexPlusRailTasksId", "codexPlusRailSponsorId",
         "codexPlusRailExtensionsId", "codexPlusRailProviderId", "codexPlusRailRemoteId", "codexPlusRailWeixinId", "codexPlusRailPeekSpec",
         "codexPlusExtensionsTab", "codexPlusPageTitle", "escapeHtml")}
-      const codexPlusBackendGeneration = 1, codexPlusBackendStatus = {}, codexPlusSettingsCatalog = {}, codexPlusUserScriptsLoaded = true, codexPlusVersion = "test";
+      const window = { __codexPlusBackendGeneration: 1 }, codexPlusBackendGeneration = 1, codexPlusBackendStatus = {}, codexPlusSettingsCatalog = {}, codexPlusUserScriptsLoaded = true, codexPlusVersion = "test";
       const codexPlusRailTemplateButton = () => template, codexPlusRailPrimaryAnchor = () => null, codexPlusActiveEntry = () => null;
       const syncCodexPlusRailNativeSelection = () => {}, refreshCodexPlusPagePosition = () => {}, attachCodexPlusRailTooltip = () => {};
       const installCodexPlusNavPeek = () => events.push("peek"), refreshCodexPlusRailNavigation = () => events.push("extensions");
@@ -1023,6 +1039,13 @@ describe("renderer injection header compatibility", () => {
     api.peek(ids[0]).pick({ getAttribute: (key: string) => key === "data-codex-plus-settings-nav" ? "tools" : null });
     api.peek(ids[0]).pick({ getAttribute: () => "provider" });
     assert.deepEqual(events.slice(-3), ["home", "tools", "provider"]);
+    const previous = entries.get(ids[0]);
+    plugin.className = "native-after-loading";
+    api.install();
+    const refreshed = entries.get(ids[0]);
+    assert.notEqual(refreshed, previous, "原生模板加载后要恢复实际样式");
+    api.install();
+    assert.equal(entries.get(ids[0]), refreshed, "普通滚动不重建入口");
     assert.equal(api.peek(ids[2]).items, "scripts");
     for (const id of ["remote", "weixin", "sponsor"]) assert.equal(api.peek(`codex-plus-rail-${id}`), null);
     hasRail = false;
@@ -1465,7 +1488,7 @@ let codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
 let codexPlusScriptMarket = { scripts: [], packages: [], loaded: false, loading: false, message: "" };
 let codexPlusExtensionsQuery = "", codexPlusExtensionsFilter = "market", codexPlusExtensionsSelected = null;
 let codexPlusPackageInstalling = "";
-const codexPlusUiIsEnglish = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
+const codexPlusUiIsEnglish = () => false, codexPlusUiWantsTranslation = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
 ${segment(renderer, "  function userScriptStatusLabel(", "  async function uninstallUserScript(")}
 ${segment(renderer, "  function codexPlusExtensionsEntries()", "  const codexPlusAdsUrl =")}
 ${segment(renderer, "  let codexPlusExtensionsDetailTab =", "  // 拓展页的「社区 / 我发布的 / dsh 插件」")}
@@ -2260,17 +2283,25 @@ return {
 });
 
 describe("renderer injection scan scheduling", () => {
-  async function scheduler() {
+  async function scheduler(sidebarOptimization?: boolean) {
     const schedule = await readFile(new URL("../../../assets/inject/renderer-inject/98-scan-schedule.js", import.meta.url), "utf8");
     const listeners = new Set<() => void>();
     const timers = new Map<number, () => void>(), frames = new Map<number, () => void>();
     const steps: string[] = [];
     let id = 0, installed = "", attempts = 0;
     let retry: (() => void) | undefined;
+    let now = 500;
+    let scroll: ((event: object) => void) | undefined;
     const document = {
       hidden: true,
-      addEventListener(type: string, cb: () => void) { if (type === "visibilitychange") listeners.add(cb); },
-      removeEventListener(type: string, cb: () => void) { if (type === "visibilitychange") listeners.delete(cb); },
+      addEventListener(type: string, cb: () => void) {
+        if (type === "visibilitychange") listeners.add(cb);
+        if (type === "scroll") scroll = cb;
+      },
+      removeEventListener(type: string, cb: () => void) {
+        if (type === "visibilitychange") listeners.delete(cb);
+        if (type === "scroll" && scroll === cb) scroll = undefined;
+      },
       getElementById: (name: string) => name === installed ? {} : null,
     };
     const queue = (jobs: Map<number, () => void>) => (fn: () => void) => { jobs.set(++id, fn); return id; };
@@ -2278,7 +2309,8 @@ describe("renderer injection scan scheduling", () => {
       for (const [key, run] of [...jobs]) { jobs.delete(key); run(); }
     }
     const env = {
-      window: { removeEventListener() {} }, document,
+      window: { removeEventListener() {}, __CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__: sidebarOptimization },
+      document, Date: { now: () => now },
       setTimeout: queue(timers), clearTimeout: (id: number) => timers.delete(id),
       requestAnimationFrame: queue(frames), cancelAnimationFrame: (id: number) => frames.delete(id),
       setInterval: (cb: () => void) => { retry = cb; return ++id; }, clearInterval: () => { retry = undefined; },
@@ -2288,7 +2320,7 @@ describe("renderer injection scan scheduling", () => {
     const inject = new Function(...Object.keys(env), `
       ${rendererSource("scan", "selectors", "codexPlusPageClass", "codexPlusSidebarNavId", "codexPlusRailNavId",
         "codexPlusRailProviderId", "codexPlusRailRemoteId", "codexPlusRailWeixinId", "codexPlusRailTasksId", "codexPlusRailExtensionsId",
-        "codexPlusRailSponsorId", "codexServiceTierBadgeClass", "sessionShareButtonClass", "capacityAutoRetryChipId")}
+        "codexPlusRailSponsorId", "codexServiceTierBadgeClass", "sessionShareButtonClass", "capacityAutoRetryChipId", "quotaAutoContinueChipId")}
       const noop = () => {}, runScanStep = fn => fn(), installDictationSupportPatch = noop, pruneSessionMoreMenus = noop;
       const syncOfficialUsagePolicy = noop, loadBackendSettingsForStartup = noop, pruneRemovedSessionActions = noop,
         pruneRemovedCodexPlusUiSlots = noop, codexPluginMarketplacePatchEnabled = noop, isCodexPlusExtensionNode = noop,
@@ -2298,6 +2330,9 @@ describe("renderer injection scan scheduling", () => {
     `);
     return {
       ...inject(...Object.values(env)), steps, frames, timers, listeners,
+      advance(ms: number) { now += ms; },
+      scroll(target: object) { scroll?.({ target }); },
+      watchingScroll() { return !!scroll; },
       visible(value: boolean) { document.hidden = !value; listeners.forEach((cb) => cb()); },
       tick() { flush(timers); }, frame() { flush(frames); },
       retryUntil(entry: string) { installed = entry; for (let i = 0; i < 30; i++) retry?.(); return { attempts, retry }; },
@@ -2330,6 +2365,57 @@ describe("renderer injection scan scheduling", () => {
     h.cleanup();
     assert.equal(h.frames.size + h.timers.size + h.listeners.size, 0);
     assert.deepEqual(h.steps, ["light", "deferred", "light"]);
+  });
+
+  it("can turn off sidebar coalescing independently of bridge polling (#3858)", async () => {
+    const h = await scheduler(false);
+    h.visible(true); h.tick(); h.frame();
+    h.steps.length = 0;
+    assert.equal(h.watchingScroll(), false);
+    const row = { nodeType: 1, closest: (s: string) => s.includes("data-app-action-sidebar-thread-id") ? {} : null };
+    h.scheduleScan([{ type: "childList", target: row, addedNodes: [], removedNodes: [] }]);
+    h.advance(200); h.tick(); h.frame();
+    assert.deepEqual(h.steps, ["light", "deferred"]);
+    h.cleanup();
+  });
+
+  it("coalesces scrolling row updates but keeps a deadline and releases on a mixed mutation (#3858)", async () => {
+    const h = await scheduler();
+    const row = { nodeType: 1, closest: (s: string) => s.includes("data-app-action-sidebar-thread-id") ? {} : null };
+    const sidebar = { closest: (s: string) => s.includes("nav.sidebar-foreground") ? {} : null };
+    const change = { type: "childList", target: row, addedNodes: [], removedNodes: [] };
+    h.visible(true); h.tick(); h.frame();
+    h.steps.length = 0;
+    h.scroll(sidebar);
+    h.scheduleScan([change]);
+    h.advance(200);
+    h.scroll(sidebar);
+    h.tick();
+    assert.deepEqual(h.steps, []);
+    assert.equal(h.timers.size, 1);
+    h.advance(150);
+    h.tick(); h.frame();
+    assert.deepEqual(h.steps, ["light", "deferred"]);
+    h.scroll(sidebar);
+    h.scheduleScan([change]);
+    h.advance(200);
+    h.scroll(sidebar);
+    h.scheduleScan([change, { ...change, target: { nodeType: 1, closest: () => null } }]);
+    h.tick(); h.frame();
+    assert.equal(h.steps.length, 4);
+    h.scroll(sidebar);
+    h.scheduleScan([change]);
+    h.advance(1000);
+    h.scroll(sidebar);
+    h.tick(); h.frame();
+    assert.equal(h.steps.length, 6, "continuous scrolling must not starve a scan");
+    h.scheduleScan([change]);
+    h.visible(false);
+    assert.equal(h.timers.size, 0);
+    h.visible(true); h.tick(); h.frame();
+    assert.equal(h.steps.length, 8);
+    h.cleanup();
+    assert.equal(h.watchingScroll(), false);
   });
 
   it("stops startup retries on either navigation entry and bounds retries when neither appears", async () => {
@@ -4131,6 +4217,96 @@ describe("Codex++ 设置页按设置项清单生成", () => {
     await page.load();
     assert.deepEqual(requests, [["/settings/catalog", {}]]);
   });
+
+  it("设置项清单读取被桥接重注入打断时自动重试一次，连续重连则正常报错 (#3894)", async () => {
+    const catalog = await readCatalog();
+    const calls: string[] = [];
+    const recovered = await settingsCatalogRuntime(async (path) => {
+      calls.push(path);
+      return calls.length === 1 ? { status: "failed", message: "桥接已重新连接" } : catalog;
+    });
+    await recovered.load();
+    assert.deepEqual(calls, ["/settings/catalog", "/settings/catalog"]);
+    assert.equal(recovered.status().status, "ok");
+    assert.deepEqual(recovered.diagnostics, []);
+    assert.match(recovered.sections(), /data-codex-plus-setting-row="enhancementsEnabled"/);
+
+    let repeatedCalls = 0;
+    const repeated = await settingsCatalogRuntime(async () => {
+      repeatedCalls += 1;
+      return { status: "failed", message: "桥接已重新连接" };
+    });
+    await repeated.load();
+    assert.equal(repeatedCalls, 2, "连续遇到桥接重连时只自动重试一次，避免死循环");
+    assert.equal(repeated.status().status, "failed");
+    assert.equal(repeated.status().message, "桥接已重新连接");
+    assert.deepEqual(repeated.diagnostics.map((entry) => entry.name), ["settings_catalog_load_failed"]);
+  });
+
+  it("后端桥接恢复后自动补拉失败的设置项清单，且不因固定格式错误反复轮询 (#3894)", async () => {
+    const health = { lastSuccessAt: 0, failures: 0 };
+    let bridgeOk = false;
+    let catalogLoads = 0;
+    let catalogStatus = { status: "failed", message: "桥接不可用，请重启启动器" };
+    let catalogValue: unknown = null;
+    const window = {
+      __codexPlusBridgeHealth: health,
+      __codexSessionDeleteBridge: async () => (bridgeOk ? { status: "ok", settingsRevision: "rev-1" } : { status: "failed", message: "桥接已重新连接" }),
+    };
+    const document = { querySelector: () => null, querySelectorAll: () => [] };
+    const fetch = async () => ({ json: async () => ({ status: "ok", settingsRevision: "rev-1" }) });
+    const harness = new Function("window", "document", "fetch", "onCatalogLoad", "getCatalog", "getCatalogStatus", `
+      const helperBase = "http://helper.test", sendCodexPlusDiagnostic = () => {}, withBackendTimeout = (request) => request;
+      const syncBackendSettingsFromHeartbeat = async () => false;
+      const syncOfficialUsagePolicy = () => {};
+      let codexPlusBackendSettingsLoaded = true;
+      ${rendererSource("codexPlusSidebarNavId", "codexPlusBackendStatus", "codexPlusBackendCheckSeq", "codexPlusBackendCheckInFlight",
+        "codexPlusBackendFailureCount", "codexPlusBackendSettingsRevision", "codexPlusWeixinSyncRevision", "codexPlusWeixinSyncHeartbeat",
+        "codexPlusBridgeFailureCount", "CODEX_PLUS_BRIDGE_FAILURE_THRESHOLD", "CODEX_PLUS_BACKEND_FAILURE_THRESHOLD",
+        "codexPlusBackendGeneration", "recordCodexPlusBridgeSuccess", "recordCodexPlusBridgeFailure", "recordCodexPlusBridgeHealth",
+        "postJson", "renderBackendStatus", "checkBackendStatus")}
+      codexPlusBackendSettingsRevision = "rev-1";
+      window.__codexPlusBackendGeneration = codexPlusBackendGeneration;
+      let codexPlusSettingsCatalog = getCatalog();
+      let codexPlusSettingsCatalogStatus = getCatalogStatus();
+      function loadCodexPlusSettingsCatalog() {
+        onCatalogLoad();
+        codexPlusSettingsCatalog = getCatalog();
+        codexPlusSettingsCatalogStatus = getCatalogStatus();
+        return Promise.resolve(codexPlusSettingsCatalog);
+      }
+      return {
+        check: checkBackendStatus,
+        syncCatalog: () => {
+          codexPlusSettingsCatalog = getCatalog();
+          codexPlusSettingsCatalogStatus = getCatalogStatus();
+        },
+      };
+    `)(window, document, fetch, () => { catalogLoads += 1; }, () => catalogValue, () => catalogStatus) as {
+      check: () => Promise<void>;
+      syncCatalog: () => void;
+    };
+
+    // 1) 桥接失败仅 HTTP 回落成功时，桥接未恢复，不应提前重试 /settings/catalog
+    await harness.check();
+    assert.equal(catalogLoads, 0, "仅 HTTP 回落成功但桥接失败时不应误触清单重试");
+
+    // 2) 桥接恢复为 ok 时，自动补拉一次清单；若返回固定错误，下轮健康心跳不应反复轮询
+    bridgeOk = true;
+    catalogStatus = { status: "failed", message: "Unknown bridge path" };
+    await harness.check();
+    assert.equal(catalogLoads, 1, "桥接恢复后应自动补拉一次失败的设置项清单");
+
+    await harness.check();
+    assert.equal(catalogLoads, 1, "桥接持续正常且上次为非重连固定错误时不应反复轮询");
+
+    // 3) 即使状态已是 ok，若清单因桥接重连失败，下次健康桥接心跳也应补拉恢复
+    catalogStatus = { status: "failed", message: "桥接已重新连接" };
+    harness.syncCatalog();
+    catalogValue = { groups: [], items: [] };
+    await harness.check();
+    assert.equal(catalogLoads, 2, "清单处于桥接已重新连接失败态时，健康桥接心跳应自动补拉");
+  });
 });
 
 describe("#686 上下文感知建议开关读写 Codex 自己的设置", () => {
@@ -4705,10 +4881,10 @@ describe("拓展运行时内核", () => {
 
   it("轻量扫描每轮补齐导航、消息、面板与插槽", () => {
     const calls: string[] = [];
-    const hooks = ["installCodexPlusNavigationEntries", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
-      "refreshCodexPlusSidePanels", "refreshCodexPlusUiSlots", "installCodexPlusPageNavigationCloseHandler"];
+    const hooks = ["installCodexPlusNavigationEntries", "installCodexPlusProjectFolderPicker", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
+      "refreshCodexPlusSidePanels", "refreshCodexPlusUiSlots", "installCodexPlusPageNavigationCloseHandler", "codexPlusKeepVirtualAccountInWork"];
     const scan = new Function(...hooks, `
-      const window = {}, noop = () => {}, runCodexPlusScanSteps = noop, installStyle = noop,
+      const window = {}, noop = () => {}, runCodexPlusScanSteps = noop, runScanStep = (step) => step(), installStyle = noop,
         installCodexServiceTierDispatcherPatch = noop, installCodexAppServerClientPrototypePatch = noop,
         installCodexRemoteSessionRecoveryListener = noop, scheduleBackendHeartbeat = noop;
       ${rendererSource("scanLightweight")}
@@ -5020,6 +5196,112 @@ describe("拓展运行时内核", () => {
       h.api.prune([{ target: h.anchor, removedNodes: [host] }]);
       assert.equal(cleanups, 1);
     });
+  });
+
+  it("codexPlusMessageInfo 读取用户气泡文本时排除 data-codex-plus-ext 节点且不改动 DOM", async () => {
+    const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
+    const makeText = (nodeValue: string) => ({ nodeType: 3, nodeValue, textContent: nodeValue });
+    const makeEl = (tag: string, attrs: Record<string, string>, childNodes: any[]) => ({
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      childNodes,
+      get textContent(): string { return this.childNodes.map((child: any) => child.textContent ?? child.nodeValue ?? "").join(""); },
+      hasAttribute: (name: string) => Object.prototype.hasOwnProperty.call(attrs, name),
+      getAttribute: (name: string) => (Object.prototype.hasOwnProperty.call(attrs, name) ? attrs[name] : null),
+      querySelector(selector: string): any {
+        for (const child of this.childNodes) {
+          if (child.nodeType !== 1) continue;
+          if (selector === "[data-codex-plus-ext]" && child.hasAttribute("data-codex-plus-ext")) return child;
+          const found = child.querySelector?.(selector);
+          if (found) return found;
+        }
+        return null;
+      },
+      remove() { assert.fail("codexPlusMessageInfo 不得改动 DOM"); },
+    });
+    const noteText = "[微信专注回传 WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n仅当上面的用户请求交付图片或文件时，使用 WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa []。[/微信专注回传说明]";
+    const details = makeEl("details", { "data-codex-plus-ext": "weixin-desktop-sync", "data-codex-plus-weixin-note": "WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, [
+      makeEl("summary", {}, [makeText("微信附件回传说明")]),
+    ]);
+    const userP = makeEl("p", {}, [makeText("帮我生成图表\n")]);
+    const noteP = makeEl("p", { "data-codex-plus-weixin-note-body": "WEIXIN_ATTACHMENTS aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }, [makeText(noteText)]);
+    const markdown = makeEl("div", { "data-markdown-text-tone": "" }, [userP, details, noteP]);
+    const bubble = makeEl("div", { "data-user-message-bubble": "" }, [markdown]);
+    const anchor = {
+      closest: () => anchor,
+      getAttribute: (name: string) => (name === "data-content-search-unit-key" ? "turn-1:user-0" : null),
+      querySelector: (selector: string) => (selector === "[data-user-message-bubble]" ? bubble : null),
+    };
+    const messageInfo = new Function(`${slots}\n return codexPlusMessageInfo;`)();
+    const info = messageInfo("user", anchor);
+    assert.ok(!info.text.includes("微信附件回传说明"), "message.text 不得混入折叠标题");
+    assert.equal(info.text, `帮我生成图表\n${noteText}`, "原文与被折叠的说明必须原样返回");
+    assert.deepEqual(markdown.childNodes, [userP, details, noteP], "读取文本不得改动 DOM");
+  });
+
+  it("refreshCodexPlusMessageSlots 对微信刷新回调做 typeof 保护与异常隔离，无回调时不启观察器", async () => {
+    const slots = await readFile(new URL("../../../assets/inject/renderer-inject/92-extension-slots.js", import.meta.url), "utf8");
+    const observerStates: boolean[] = [];
+    const failures: Array<{ key: string; message: string }> = [];
+    const rendered: string[] = [];
+    const registry = {
+      messageActions: new Map<string, any>(),
+      messageDecorations: new Map<string, any>(),
+      slots: new Map<string, any>(),
+    };
+    const runWith = (weixinRefresh: unknown, hasDecoration = false, declareRefresh = true) => {
+      registry.messageDecorations.clear();
+      if (hasDecoration) {
+        registry.messageDecorations.set("user:demo:dec:1", {
+          id: "user:demo:dec:1",
+          scriptKey: "user:demo",
+          render: () => { rendered.push("decorated"); },
+        });
+      }
+      const doc = {
+        querySelectorAll: () => [],
+      };
+      const params = [
+        "document", "codexPlusRegistry", "codexPlusExtensionItems", "codexPlusMarkExtensionFailure",
+        "observerStates", "hasDecoration",
+      ];
+      const args: unknown[] = [
+        doc,
+        registry,
+        (items: Map<string, unknown>) => [...items.values()],
+        (key: string, message: string) => failures.push({ key, message }),
+        observerStates,
+        hasDecoration,
+      ];
+      if (declareRefresh) {
+        params.push("codexPlusWeixinMessageRefresh");
+        args.push(weixinRefresh);
+      }
+      const fn = new Function(
+        ...params,
+        `${slots}
+        syncCodexPlusMessageObserver = (active) => { observerStates.push(Boolean(active)); };
+        installCodexPlusSlotStyle = () => {};
+        codexPlusMessageNodes = () => hasDecoration ? [{ role: "user", node: {} }] : [];
+        codexPlusMessageInfo = () => ({ role: "user", id: "u1", turnId: "t1", conversationId: "c1", text: "hi", element: {} });
+        codexPlusMessageSlotHosts = () => ({ actionParent: null, decorationParent: {}, decorationBefore: null });
+        codexPlusRenderMessageDecorations = (_hosts, _role, items) => { items.forEach((item) => item.render()); };
+        return refreshCodexPlusMessageSlots;`,
+      );
+      fn(...args)();
+    };
+
+    runWith(undefined, false, false);
+    runWith(null, false);
+    runWith("not-a-function", false);
+    assert.deepEqual(observerStates, [false, false, false], "未声明或无有效微信刷新回调且无消息插槽时不启用观察器");
+
+    runWith(() => { throw new Error("weixin boom"); }, true);
+    assert.deepEqual(observerStates, [false, false, false, true]);
+    assert.equal(failures.length, 1);
+    assert.equal(failures[0].key, "builtin:weixin-desktop-sync");
+    assert.match(failures[0].message, /weixin boom/);
+    assert.deepEqual(rendered, ["decorated"], "微信刷新抛错不得中断其他拓展的消息插槽");
   });
 
   it("服务：inject 的拓展等依赖齐全才应用，提供者卸载即卸载、换提供者后重新应用", async () => {

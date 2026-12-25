@@ -10,6 +10,7 @@ import { AppSelect } from "./AppSelect";
 import { t, tf } from "./i18n";
 import {
   maskAccountName,
+  parseMaxOutputTokens,
   presetHost,
   providerDraftFromEntry,
   providerDraftFromPreset,
@@ -28,6 +29,8 @@ import { lookupPublicPrices } from "./ProviderExtrasDialog";
 import {
   addModel,
   autoFetchModelsKey,
+  externalApiEndpoint,
+  type modelClientSearch,
   defaultModel,
   draftKeys,
   draftModels,
@@ -41,12 +44,13 @@ import { windowSummary } from "./ProviderWindowsDialog";
 import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
+import { SubscriptionExpiry } from "./SubscriptionExpiry";
 import { RelayHeaderRows } from "./RelayHeaderRows";
 import { providerHeaderInputs } from "./relay-headers";
 
 export type ProviderFormState =
   | { mode: "preset"; preset: GatewayPreset }
-  | { mode: "custom" }
+  | { mode: "custom"; client?: ReturnType<typeof modelClientSearch> }
   /** focus：从详情里「请求头」的编辑进来时，打开就滚到请求头一节。 */
   | { mode: "edit"; entry: GatewayPoolEntry; focus?: "headers" };
 
@@ -138,8 +142,21 @@ export function ProviderFormDialog({
   const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
   const chosenModel = defaultModel(draft);
-  const firstKey = keys.map((key) => key.trim()).find(Boolean) ?? "";
+  const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
+  const [catalogKeyId, setCatalogKeyId] = useState("");
+  const catalogOptions = savedKeys.length
+    ? savedKeys.map(item => ({
+        value: item.id,
+        label: item.masked,
+        disabled: form.mode === "edit" && form.entry.credentials?.some(c => c.id === item.id && c.settings.disabled),
+      }))
+    : resolvedKeyRowIds.flatMap((value, i) => keys[i].trim() ? [{ value, label: tf("第 {0} 个 Key", [i + 1]) }] : []);
+  const pickedKey = catalogOptions.some(item => item.value === catalogKeyId) ? catalogKeyId : "";
+  const firstKey = !savedKeys.length && pickedKey
+    ? keys[resolvedKeyRowIds.indexOf(pickedKey)].trim()
+    : keys.map((key) => key.trim()).find(Boolean) ?? "";
   const headerCount = (draft.customHeaders ?? []).filter((row) => row.key.trim()).length;
+  const showCompactionReuse = draft.protocol === "responses" && !(form.mode === "edit" && form.entry.account);
   const compatEnabledCount =
     Number(draft.stripImageGenerationTool === true)
     + Number(draft.stripResponsesImageDetail === true)
@@ -147,6 +164,7 @@ export function ProviderFormDialog({
     + Number(Boolean(draft.imageCompress))
     + Number(draft.zstdRequestCompression === true)
     + Number(draft.disableToolSearch === true)
+    + Number(showCompactionReuse && draft.localCompactionPromptAtEnd === true)
     + Number(draft.multiAgent === "v1" || draft.multiAgent === "v2")
     + Number(Boolean(draft.compactionModel?.trim()));
   const canFetch = (subscriptionEditing || (Boolean(draft.baseUrl.trim()) && (Boolean(firstKey) || editing))) && !fetching;
@@ -154,9 +172,23 @@ export function ProviderFormDialog({
   // 弹窗外壳：Esc 走全局栈（「从上游获取」的勾选列表开着时 Esc 先收起列表）；改过再关先确认，
   // 不丢粘贴好的 Key 和挑好的模型。自动查到的价格不算改动。
   const titleId = useId();
-  const [initialDraft] = useState(() => JSON.stringify({ ...draft, modelPrices: undefined }));
+  const initialDraftRef = useRef(JSON.stringify({ ...draft, modelPrices: undefined }));
+  const syncedEntryMaxOutputRef = useRef(windowsEntry?.maxOutputTokens ?? null);
+  useEffect(() => {
+    const nextMaxOutput = windowsEntry?.maxOutputTokens ?? null;
+    if (nextMaxOutput === syncedEntryMaxOutputRef.current) return;
+    syncedEntryMaxOutputRef.current = nextMaxOutput;
+    const text = nextMaxOutput ? String(nextMaxOutput) : "";
+    setDraft((previous) => {
+      const updated = { ...previous, maxOutputTokens: text };
+      if (JSON.stringify({ ...previous, modelPrices: undefined }) === initialDraftRef.current) {
+        initialDraftRef.current = JSON.stringify({ ...updated, modelPrices: undefined });
+      }
+      return updated;
+    });
+  }, [windowsEntry?.maxOutputTokens]);
   const [initialFirstKey] = useState(() => firstKey);
-  const dirty = JSON.stringify({ ...draft, modelPrices: undefined }) !== initialDraft || picker !== null || modelInput.trim() !== "";
+  const dirty = JSON.stringify({ ...draft, modelPrices: undefined }) !== initialDraftRef.current || picker !== null || modelInput.trim() !== "";
   const { backdropProps, dialogProps, requestClose, confirmAction } = useModalShell<HTMLFormElement>({ onClose: onCancel, dirty, labelledBy: titleId });
   const onEditWindows = onEditWindowsProp
     ? (list: string[]) => {
@@ -217,6 +249,7 @@ export function ProviderFormDialog({
         baseUrl: current.draft.baseUrl.trim(),
         protocol: current.draft.protocol,
         apiKey: current.firstKey,
+        keyId: savedKeys.length ? pickedKey || null : null,
         providerId: form.mode === "edit" ? form.entry.id : null,
         // 弹窗里正在编辑的请求头（#3075）：有的中转不带指定头连模型列表都不给。
         customHeaders: subscriptionEditing ? null : providerHeaderInputs(current.draft.customHeaders ?? []),
@@ -224,7 +257,7 @@ export function ProviderFormDialog({
       if (!mountedRef.current || seq !== fetchSeqRef.current) return;
       const latest = latestRef.current;
       const latestSignature = `${latest.draft.protocol}\0${latest.draft.baseUrl.trim()}\0${latest.firstKey}`;
-      if (source === "auto" && (latestSignature !== startedSignature || latest.picker !== null)) return;
+      if (latestSignature !== startedSignature || (source === "auto" && latest.picker !== null)) return;
       const fetched = result.models ?? [];
       if (result.status !== "ok" || !fetched.length) {
         setFetchNote(
@@ -257,7 +290,10 @@ export function ProviderFormDialog({
   };
 
   // 新建供应商填好地址和 Key 后停顿 700ms 自动获取一次模型，同组配置只触发一次且不抢输入焦点。
+  const client = form.mode === "custom" ? form.client : null;
+  const endpoint = client ? externalApiEndpoint(draft.baseUrl) : null;
   const autoFetchSignature = autoFetchModelsKey({
+    manualOnly: Boolean(client),
     editing,
     subscriptionEditing,
     baseUrl: draft.baseUrl,
@@ -286,7 +322,6 @@ export function ProviderFormDialog({
   const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : keyUrl ? tf("在 {0} 获取 Key", [presetHost(keyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
   // 编辑时已保存的 Key 只列打码后的样子，增删、替换在共享供应商详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
-  const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
   const keyHint = editing ? (savedKeys.length ? (keyList ? t("可单独添加、替换、测试或删除 Key") : t("在供应商详情的「Key」一行里单独替换、删除或添加")) : t("留空表示不改")) : preset?.defaultKey ? t("本机服务不校验 Key，保留默认值即可") : t("多个自动轮换");
   const showFieldErrors = editing || dirty || attempted;
   const nameInvalid = showFieldErrors && !draft.name.trim();
@@ -294,6 +329,7 @@ export function ProviderFormDialog({
   const keysInvalid = showFieldErrors && !subscriptionEditing && !editing && !draft.keys.trim();
   const proxyInvalid = showFieldErrors && subscriptionEditing && Boolean(proxyAddressError(draft.proxy));
   const modelsInvalid = showFieldErrors && !subscriptionEditing && !draft.model.trim() && models.length === 0;
+  const maxOutputInvalid = showFieldErrors && !subscriptionEditing && Number.isNaN(parseMaxOutputTokens(draft.maxOutputTokens ?? ""));
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -332,9 +368,11 @@ export function ProviderFormDialog({
         {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? <SubscriptionExpiry entry={form.entry} /> : null}
           {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
+            {client ? <p className="pf-note">{tf("请只填写 API 服务商提供的地址和密钥，不要粘贴 {0} 登录凭据。此处按独立 API 计费，需手动获取或填写模型。", [client])}</p> : null}
             <div className="pf-grid">
               <label className="pf-field">
                 <span>{t("名称")}</span>
@@ -362,6 +400,11 @@ export function ProviderFormDialog({
                 value={draft.baseUrl}
               />
             </label>
+            {endpoint ? (
+              <button className="pf-link" type="button" disabled={fetching} onClick={() => update(endpoint)}>
+                {tf("从完整地址提取基础地址，并切换为 {0} 协议", [PROTOCOLS.find((item) => item.id === endpoint.protocol)!.label])}
+              </button>
+            ) : null}
             <div className="pf-field">
               <div className="pf-field-head">
                 <span>{t("API Key")} <small>{keyHint}</small></span>
@@ -467,6 +510,25 @@ export function ProviderFormDialog({
                 <RefreshCw className={fetching ? "animate-spin" : ""} />{fetching ? t("获取中…") : t("从上游获取")}
               </button>
             </h4>
+            {catalogOptions.length > 1 ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  value={pickedKey}
+                  disabled={fetching || picker !== null}
+                  options={[
+                    { value: "", label: savedKeys.length ? t("当前选中的 Key") : t("首个非空 Key") },
+                    ...catalogOptions,
+                  ]}
+                  onChange={next => {
+                    manualFetchedRef.current = true;
+                    setCatalogKeyId(next);
+                    setFetchNote(null);
+                  }}
+                />
+              </div>
+            ) : null}
             {fetchNote ? <p className="pf-note" data-tone={fetchNote.tone}>{fetchNote.text}</p> : null}
             {picker ? (
               <ModelPicker
@@ -508,6 +570,20 @@ export function ProviderFormDialog({
               />
             </div>
             <p className="pf-hint">{t("星标是默认模型；Agent 请求这些模型名时会路由到这个供应商。")}</p>
+            {!subscriptionEditing ? (
+              <label className="pf-field">
+                <span>{t("最大输出 tokens")} <small>{t("可选，留空沿用默认")}</small></span>
+                <Input
+                  aria-invalid={maxOutputInvalid || undefined}
+                  inputMode="numeric"
+                  onChange={(event) => update({ maxOutputTokens: event.currentTarget.value })}
+                  placeholder={draft.protocol === "anthropicMessages" ? "8192" : t("留空按默认")}
+                  spellCheck={false}
+                  title={t("单次回复最大输出 tokens，如 8192、64k；留空沿用默认")}
+                  value={draft.maxOutputTokens ?? ""}
+                />
+              </label>
+            ) : null}
             {/* 编辑时：加完模型顺手设上下文窗口（#2785），复用详情里的窗口弹窗，按这里正在编辑的模型列表列出。 */}
             {windowsEntry && onEditWindows ? (
               <div className="pf-windows-entry">
@@ -534,6 +610,20 @@ export function ProviderFormDialog({
               </summary>
               <div className="pf-fold-body pf-compat-list">
                 <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
+                {showCompactionReuse ? (
+                  <label className="pf-switch">
+                    <input
+                      checked={draft.localCompactionPromptAtEnd === true}
+                      onChange={(event) => update({ localCompactionPromptAtEnd: event.currentTarget.checked })}
+                      type="checkbox"
+                    />
+                    <span>
+                      <strong>{t("本地压缩缓存复用（实验）")}</strong>
+                      <small>{t("仅在压缩跟随主模型，且会话、供应商、API Key 和模型均相同时补回工具声明。切换线路或密钥后分别记录。可能增加输入费用或影响摘要质量，不保证命中缓存。默认关闭。")}</small>
+                    </span>
+                    <span aria-hidden="true" className="toggle-switch-visual"><span className="toggle-switch-thumb" /></span>
+                  </label>
+                ) : null}
                 {!subscriptionEditing ? (
                       <>
                         <div className="pf-field">
@@ -634,7 +724,7 @@ export function ProviderFormDialog({
           ) : (
             <span className="pf-error" />
           )}
-          <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">{t("取消")}</Button>
+          <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">{t("取消")}</Button>
           <Button disabled={busy !== null || Boolean(validation)} size="sm" type="submit">{busy ? t("保存中") : editing ? t("保存") : (submitLabel ?? t("添加供应商"))}</Button>
         </footer>
       </form>

@@ -185,15 +185,19 @@ fn toggle<R: Runtime>(app: &AppHandle<R>, anchor: PhysicalPosition<f64>) {
 fn round_corners<R: Runtime>(app: &AppHandle<R>, window: &tauri::WebviewWindow<R>) {
     #[cfg(target_os = "macos")]
     {
-        let Ok(pointer) = window.ns_window() else {
-            return;
-        };
-        let address = pointer as usize;
+        let _ = window;
+        let app_handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            // SAFETY: 指针来自 Tauri 的 `ns_window()`，面板只隐藏不销毁，窗口一直有效。
+            let Some(window) = app_handle.get_webview_window(LABEL) else {
+                return;
+            };
+            let Ok(pointer) = window.ns_window() else {
+                return;
+            };
+            // SAFETY: 指针在主线程实时取自仍存活的 WebviewWindow 的 `ns_window()`。
             unsafe {
                 codex_plus_core::macos_window::round_corners(
-                    address as *mut std::ffi::c_void,
+                    pointer as *mut std::ffi::c_void,
                     CORNER_RADIUS,
                 )
             };
@@ -288,6 +292,11 @@ pub async fn tray_panel_action<R: Runtime>(app: AppHandle<R>, action: String) {
             hide(&app);
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || crate::show_main_window_from(&handle));
+        }
+        "windows" if cfg!(windows) => {
+            hide(&app);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || crate::show_codex_windows(&handle));
         }
         "quit" => {
             crate::request_app_exit(&app);

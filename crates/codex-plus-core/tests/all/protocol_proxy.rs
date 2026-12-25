@@ -2649,6 +2649,11 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
         "input": [
             {
                 "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "leading developer" }]
+            },
+            {
+                "type": "message",
                 "role": "user",
                 "content": [{ "type": "input_text", "text": "hello" }]
             },
@@ -2666,10 +2671,13 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
     }))
     .unwrap();
 
+    // 仅合并开头连续的 system/developer 到 messages[0]；
+    // 对话中段的 developer 原地降级为 user，避免改动首条 system 导致历史前缀缓存失效（#3933），
+    // 同时仍保证全对话只有 messages[0] 是 system（兼容 MiniMax 等严格上游）。
     assert_eq!(converted["messages"][0]["role"], "system");
     assert_eq!(
         converted["messages"][0]["content"],
-        "root system\n\nlate developer"
+        "root system\n\nleading developer"
     );
     let system_count = converted["messages"]
         .as_array()
@@ -2679,7 +2687,219 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
         .count();
     assert_eq!(system_count, 1);
     assert_eq!(converted["messages"][1]["role"], "user");
-    assert_eq!(converted["messages"][2]["role"], "assistant");
+    assert_eq!(converted["messages"][1]["content"], "hello");
+    assert_eq!(converted["messages"][2]["role"], "user");
+    assert_eq!(converted["messages"][2]["content"], "late developer");
+    assert_eq!(converted["messages"][3]["role"], "assistant");
+    assert_eq!(converted["messages"][3]["content"], "ok");
+}
+
+#[test]
+fn mid_conversation_developer_messages_do_not_mutate_system_prefix_across_turns() {
+    let turn1 = responses_to_chat_completions(json!({
+        "model": "deepseek-v4.1-flash",
+        "instructions": "stable root prompt",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "initial policy" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 1" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "reply 1" }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let turn2 = responses_to_chat_completions(json!({
+        "model": "deepseek-v4.1-flash",
+        "instructions": "stable root prompt",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "initial policy" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 1" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "reply 1" }]
+            },
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "<permissions>new turn directive</permissions>" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 2" }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    assert_eq!(
+        turn1["messages"][0], turn2["messages"][0],
+        "新增中段 developer 消息不得污染 messages[0] 导致历史前缀缓存失效"
+    );
+    let m2 = turn2["messages"].as_array().unwrap();
+    assert!(
+        m2[1..].iter().all(|message| message["role"] != "system"),
+        "首条之后不允许出现 system 角色：{m2:?}"
+    );
+    assert_eq!(m2[3]["role"], "user");
+    assert_eq!(m2[3]["content"], "<permissions>new turn directive</permissions>");
+    assert_eq!(m2[4]["role"], "user");
+    assert_eq!(m2[4]["content"], "turn 2");
+}
+
+#[tokio::test]
+async fn chat_completions_pre_output_http_200_cutoff_fails_over_to_next_candidate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 主候选返回 HTTP 200 text/event-stream 后，仅发 role 空增量便直接断开（无任何正文/推理/工具输出）。
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let primary_hits_clone = primary_hits.clone();
+    let primary_task = tokio::spawn(async move {
+        let (mut socket, _) = primary_listener.accept().await.unwrap();
+        primary_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-drop\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            )
+            .await
+            .unwrap();
+        drop(socket);
+    });
+
+    // 备用候选正常返回 Chat SSE。
+    let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let backup_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backup_hits_clone = backup_hits.clone();
+    let backup_task = tokio::spawn(async move {
+        let (mut socket, _) = backup_listener.accept().await.unwrap();
+        backup_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-ok\",\"choices\":[{\"delta\":{\"content\":\"from backup\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let primary = RelayProfile {
+        id: "chat-drop-primary".to_string(),
+        name: "Primary".to_string(),
+        base_url: format!("http://{primary_addr}/v1"),
+        api_key: "sk-primary".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        relay_mode: RelayMode::PureApi,
+        model_list: "deepseek-v4.1-flash".to_string(),
+        ..RelayProfile::default()
+    };
+    let backup = RelayProfile {
+        id: "chat-drop-backup".to_string(),
+        name: "Backup".to_string(),
+        base_url: format!("http://{backup_addr}/v1"),
+        api_key: "sk-backup".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        relay_mode: RelayMode::PureApi,
+        model_list: "deepseek-v4.1-flash".to_string(),
+        ..RelayProfile::default()
+    };
+    let aggregate_id = "chat-drop-agg".to_string();
+    let aggregate_relay = RelayProfile {
+        id: aggregate_id.clone(),
+        name: "Aggregate".to_string(),
+        relay_mode: RelayMode::Aggregate,
+        ..RelayProfile::default()
+    };
+    let mut settings = BackendSettings::default();
+    settings.relay_profiles = vec![primary, backup, aggregate_relay];
+    settings.active_relay_id = aggregate_id.clone();
+    settings.active_aggregate_relay_id = aggregate_id.clone();
+    settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+        id: aggregate_id,
+        name: "Aggregate".to_string(),
+        session_provider: RelaySessionProvider::Custom,
+        model_aggregation_enabled: false,
+        strategy: AggregateRelayStrategy::Failover,
+        members: vec![
+            AggregateRelayMember {
+                relay_id: "chat-drop-primary".to_string(),
+                weight: 1,
+            },
+            AggregateRelayMember {
+                relay_id: "chat-drop-backup".to_string(),
+                weight: 1,
+            },
+        ],
+        routes: Vec::new(),
+        default_relay_id: String::new(),
+        sync_default_member_login: false,
+        auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
+    }];
+
+    let body = serde_json::to_string(&json!({
+        "model": "deepseek-v4.1-flash",
+        "stream": true,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "ping" }]
+        }]
+    }))
+    .unwrap();
+
+    let mut upstream = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .expect("主候选首字前断流后应自动切到备用候选");
+
+    primary_task.await.unwrap();
+    backup_task.await.unwrap();
+
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(backup_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(upstream.status_code, 200);
+    let mut combined = std::mem::take(&mut upstream.stream_prefix);
+    combined.extend_from_slice(&upstream.read_body().await.unwrap());
+    let body_text = String::from_utf8_lossy(&combined);
+    assert!(
+        body_text.contains("from backup"),
+        "备用候选应正常交付响应内容：{body_text}"
+    );
 }
 
 #[test]
@@ -9560,6 +9780,29 @@ async fn buffered_mode_does_not_retry_a_complete_terminal_json_at_eof() {
 }
 
 #[tokio::test]
+async fn buffered_mode_delivers_joined_tail_once_without_charging_for_a_retry() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"end\"}\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"id\":\"resp_one\"}}",
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener,vec![proxy_sse_response(body)]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".into();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#, settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts,1);
+    let bytes = result.read_body().await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("\"end\"}\n\ndata: {\"type\":\"response.completed\""),"{text}");
+    assert_eq!(server.await.unwrap().len(),1);
+}
+
+#[tokio::test]
 async fn proxy_auto_retry_does_not_retry_after_commit_with_zero_delay() {
     // 首字提交延迟显式设为 0：正文一出现就提交，回到旧行为，之后的过载只能
     // 交给 Codex 原生重试，代理不得再重放流。
@@ -10464,6 +10707,8 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,
@@ -10765,6 +11010,8 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,
@@ -10899,4 +11146,365 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
     );
 
     server.abort();
+}
+
+/// #3879：第三方中转回 413（openresty HTML 页）时，代理自动带 Zstd 重发一次就成功；
+/// 请求轨迹记下请求体大小、413 缩小重发的尝试详情与重试原因。
+#[tokio::test]
+async fn upstream_413_is_recovered_with_zstd_and_recorded_in_trace() {
+    use codex_plus_core::protocol_proxy::{ForcedRelay, open_responses_proxy_request_for_relay};
+    use std::sync::{Arc, Mutex};
+
+    const PAGE: &str = "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<(bool, Value)>>> = Arc::default();
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        let mut index = 0;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let zstd = head.contains("content-encoding: zstd");
+            let raw = if zstd {
+                zstd::stream::decode_all(std::io::Cursor::new(&body)).unwrap()
+            } else {
+                body
+            };
+            record.lock().unwrap().push((zstd, serde_json::from_slice(&raw).unwrap()));
+            let response = if index == 0 {
+                format!(
+                    "HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                )
+            } else {
+                let ok = r#"{"id":"resp_it413","object":"response","status":"completed","output":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                )
+            };
+            index += 1;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let relay = RelayProfile {
+        id: format!("it-413-shrink-{}", addr.port()),
+        name: "IT 413".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/v1"),
+        api_key: "sk-test".to_string(),
+        ..Default::default()
+    };
+    let request = json!({"model": "gpt-5", "input": "hello ".repeat(2048)});
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        open_responses_proxy_request_for_relay(
+            &request.to_string(),
+            BackendSettings::default(),
+            ForcedRelay { relay, upstream_model: None, auto_retry: false, gateway_retry: None },
+            None,
+            "/responses",
+            ProxySessionHeaders::default(),
+            None,
+        ),
+    )
+    .await
+    .expect("413 自救不能打转")
+    .unwrap();
+    assert_eq!(response.status_code, 200);
+    let trace = response.request_trace.clone().unwrap();
+    assert!(trace.request_body_bytes.is_some_and(|bytes| bytes > 10_000), "{trace:?}");
+    assert_eq!(trace.payload_shrunk, Some(false));
+    assert_eq!(trace.inline_image_count, None);
+    assert!(trace.retry_reasons.iter().any(|reason| reason == "payload_too_large_shrink"));
+    assert!(trace.attempt_details.iter().any(|detail| {
+        detail.code.as_deref() == Some("413")
+            && detail
+                .message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("payload_too_large_shrink"))
+    }));
+    // 请求轨迹序列化后带上新字段（只有数字），旧字段不受影响。
+    let serialized = serde_json::to_value(&trace).unwrap();
+    assert!(serialized["requestBodyBytes"].as_u64().is_some());
+    assert_eq!(serialized["payloadShrunk"], false);
+
+    let seen = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(seen.len(), 2, "最初 413 + 一次 Zstd 重发");
+    assert!(!seen[0].0);
+    assert!(seen[1].0);
+    assert_eq!(seen[1].1["input"], request["input"]);
+}
+
+/// #3879：只有 413 的 HTML 错误页会被摘成一句话；502 的 HTML 原样保留。
+#[test]
+fn upstream_413_html_error_is_summarized_but_502_html_is_untouched() {
+    let page = b"<html><head><title>413 Request Entity Too Large</title></head><body><center><h1>413 Request Entity Too Large</h1></center><hr><center>nginx</center></body></html>";
+    let error = responses_error_from_upstream(413, "text/html", page);
+    assert_eq!(error["error"]["message"], "413 Request Entity Too Large (nginx)");
+    assert_eq!(error["error"]["type"], "upstream_error");
+    assert_eq!(error["error"]["code"], "413");
+
+    let bad_gateway = responses_error_from_upstream(502, "text/html", b"<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["message"], "<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["code"], "502");
+}
+
+async fn spawn_gateway_hop_mock(
+    replies: Vec<(u16, &'static str, String)>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        for (status, content_type, reply_body) in replies {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head_str = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head_str
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let parsed = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            record.lock().unwrap().push(parsed);
+            let status_line = match status {
+                200 => "200 OK",
+                400 => "400 Bad Request",
+                429 => "429 Too Many Requests",
+                502 => "502 Bad Gateway",
+                _ => "500 Internal Server Error",
+            };
+            let response = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply_body}",
+                reply_body.len()
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+    (addr, seen, server)
+}
+
+fn gateway_hop_settings(addr: std::net::SocketAddr) -> BackendSettings {
+    let relay = RelayProfile {
+        id: codex_plus_core::gateway::apply::CODEX_GATEWAY_RELAY_ID.to_string(),
+        name: "Codex++ 本地服务".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/gw/codex/v1"),
+        upstream_base_url: format!("http://{addr}/gw/codex/v1"),
+        api_key: "cpx-gw-fixture".to_string(),
+        model: "gpt-5.4".to_string(),
+        model_list: "gpt-5.4".to_string(),
+        ..Default::default()
+    };
+    BackendSettings {
+        relay_profiles_enabled: true,
+        active_relay_id: relay.id.clone(),
+        relay_profiles: vec![relay],
+        ..Default::default()
+    }
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得在开启目录外模型映射时提前改写模型名，
+/// 否则自动审批（codex-auto-review）、停用模型拦截、起名与动态路由会与 /gw/codex/v1 不一致。
+#[tokio::test]
+async fn gateway_hop_preserves_unlisted_model_names_for_gateway_routing() {
+    let ok = json!({
+        "id": "resp_ok", "object": "response", "status": "completed", "output": []
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (200, "application/json", ok.clone()),
+        (200, "application/json", ok),
+    ])
+    .await;
+    let mut settings = gateway_hop_settings(addr);
+    settings.protocol_proxy_map_unlisted_models = true;
+
+    for model in ["codex-auto-review", "retired-custom-model"] {
+        let body = json!({
+            "model": model,
+            "input": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let response = open_responses_proxy_request_with_settings(&body, settings.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, 200);
+    }
+
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0]["model"], "codex-auto-review",
+        "第一跳不能把自动审批模型改成默认模型"
+    );
+    assert_eq!(
+        recorded[1]["model"], "retired-custom-model",
+        "第一跳不能把未发布/已停用模型静默改成默认模型"
+    );
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得再跑一遍请求避震，
+/// 否则 429 gateway_keys_cooling 与已耗尽重试的 502 会在第一跳被重复重发。
+#[tokio::test]
+async fn gateway_hop_skips_duplicate_auto_retry_for_cooling_and_upstream_errors() {
+    let cooling = json!({
+        "error": {
+            "type": "rate_limit_error",
+            "code": "gateway_keys_cooling",
+            "message": "当前模型的可用凭据正在冷却，约 30 秒后恢复"
+        }
+    })
+    .to_string();
+    let bad_gateway = json!({
+        "error": { "type": "upstream_error", "message": "upstream 502" }
+    })
+    .to_string();
+
+    for (expected_status, reply) in [(429, cooling), (502, bad_gateway)] {
+        let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+            (expected_status, "application/json", reply.clone()),
+            (expected_status, "application/json", reply.clone()),
+            (expected_status, "application/json", reply),
+        ])
+        .await;
+        let mut settings = gateway_hop_settings(addr);
+        settings.protocol_proxy_auto_retry = true;
+        settings.protocol_proxy_auto_retry_max_attempts = 2;
+        settings.protocol_proxy_auto_retry_interval_seconds = 0;
+        settings.protocol_proxy_auto_retry_status_codes = vec![429, 502, 503];
+
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [{"role": "user", "content": "hi"}]
+        })
+        .to_string();
+        let response = open_responses_proxy_request_with_settings(&body, settings)
+            .await
+            .unwrap();
+        assert_eq!(response.status_code, expected_status);
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(
+            count, 1,
+            "状态码 {expected_status} 在网关第一跳只应发一次，不能重复触发请求避震"
+        );
+    }
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得执行 exec 兼容改写或写入全局缓存，
+/// exec 协商必须只在网关第二跳按真实上游供应商各自隔离执行。
+#[tokio::test]
+async fn gateway_hop_skips_exec_adaptation_and_cache_pollution() {
+    let exec_rejection = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unsupported custom tool: 'exec'. Only 'apply_patch' is supported.",
+            "param": "tools[0]"
+        }
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (400, "application/json", exec_rejection.clone()),
+        (400, "application/json", exec_rejection),
+    ])
+    .await;
+    let settings = gateway_hop_settings(addr);
+    let body = json!({
+        "model": "gpt-5.4",
+        "tools": [{ "type": "custom", "name": "exec", "description": "run command" }],
+        "input": [{"role": "user", "content": "hi"}]
+    })
+    .to_string();
+    let response = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .unwrap();
+    assert_eq!(response.status_code, 400);
+    assert!(!response.exec_adapted);
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "网关第一跳收到 exec 400 不得自行改写重发并污染缓存"
+    );
+}
+
+/// #3916：/v1 入口转给本地网关的第一跳不得重复执行 v2 压缩探测与降级重发，
+/// 否则网关第二跳已返回压缩错误时，第一跳会剥掉 compaction_trigger 再发一次普通请求。
+#[tokio::test]
+async fn gateway_hop_skips_duplicate_v2_compaction_probe_and_fallback() {
+    let rejected = json!({
+        "error": {
+            "type": "invalid_request_error",
+            "message": "Unsupported input item type: compaction_trigger"
+        }
+    })
+    .to_string();
+    let (addr, seen, server) = spawn_gateway_hop_mock(vec![
+        (400, "application/json", rejected.clone()),
+        (200, "application/json", json!({"id": "resp_unexpected", "output": []}).to_string()),
+    ])
+    .await;
+    let settings = gateway_hop_settings(addr);
+    let body = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            {"type": "compaction_trigger"}
+        ]
+    })
+    .to_string();
+    let response = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .unwrap();
+    assert_eq!(response.status_code, 400);
+    let recorded = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(
+        recorded.len(),
+        1,
+        "网关第一跳不得在第二跳返回 400 后剥掉 compaction_trigger 重发一次"
+    );
+    assert!(
+        recorded[0]["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["type"] == "compaction_trigger"),
+        "第一跳必须原样带 compaction_trigger 转给第二跳网关"
+    );
 }

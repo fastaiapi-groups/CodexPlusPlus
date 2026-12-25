@@ -247,6 +247,25 @@ test("every catalog string the manager shows has an English translation", () => 
   assert.deepEqual(missing, []);
 });
 
+test("every catalog description has a Traditional Chinese counterpart for the injected settings page", () => {
+  // 注入设置页的繁中模式按 catalog 的 descriptionTw 字段下发长说明（管理器不读），
+  // 缺一条繁中用户在繁中界面就会看到简中长文，这里守住覆盖。
+  const missing: string[] = [];
+  for (const group of enhancementCatalog.groups) {
+    if (group.description?.trim() && !group.descriptionTw?.trim()) missing.push(`group ${group.id}`);
+  }
+  for (const item of enhancementCatalog.items) {
+    if (item.description.trim() && !item.descriptionTw?.trim()) missing.push(`item ${item.key}`);
+    if (item.descriptionWhenEnhancementsOn?.trim() && !item.descriptionWhenEnhancementsOnTw?.trim()) {
+      missing.push(`item ${item.key} (whenOn)`);
+    }
+  }
+  for (const builtin of enhancementCatalog.builtins) {
+    if (builtin.description.trim() && !builtin.descriptionTw?.trim()) missing.push(`builtin ${builtin.id}`);
+  }
+  assert.deepEqual(missing, []);
+});
+
 test("the two session data settings are manager-only catalog metadata with matching English translations", () => {
   const keys = ["sessionSourceRules", "sessionRetentionPolicies"];
   assert.deepEqual(enhancementCatalog.dataSettings?.map(({ key }) => key).sort(), [...keys].sort());
@@ -363,7 +382,7 @@ test("enhancement settings save automatically and show a permanent status at the
 
   // 保存不弹窗；保存期间的改动保留草稿并同步版本号。
   // 语音输入在 Codex 里改，配置不完整也不能挡住管理器里其他设置的保存。
-  const autoSave = appSource.slice(appSource.indexOf("const autoSaveSettings = async"), appSource.indexOf("const beginWeixinQrLogin"));
+  const autoSave = appSource.slice(appSource.indexOf("const autoSaveSettings = async"), appSource.indexOf("const useDesktopCodexCli"));
   assert.doesNotMatch(autoSave, /showNotice\(|dictationSettingsIssue/);
   assert.doesNotMatch(appSource, /dictationSettingsIssue/);
   assert.match(autoSave, /backendSettingsEqual\(current, snapshot\) \? saved : \{ \.\.\.current, revision: saved\.revision \}/);

@@ -16,6 +16,10 @@ import {
 } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
+import { appConfirm } from "./app-dialog";
+import { releaseManagedCatalog } from "./catalog-release";
+import { SkydiveControl } from "./SkydiveControl";
+import { SshProviderControl } from "./SshProviderControl";
 import {
   Cable,
   Download,
@@ -448,6 +452,7 @@ export function RelayScreen({
   advanced,
   advancedOpen = false,
   onOpenGateway,
+  onComputerUse,
   onManageGroups,
   onConnectGateway,
   sharedConnecting = false,
@@ -473,6 +478,7 @@ export function RelayScreen({
   advancedOpen?: boolean;
   /** 打开网关的共享供应商。 */
   onOpenGateway?: () => void;
+  onComputerUse?: () => void;
   /** 跳到本地服务「路由」页管理模型组。 */
   onManageGroups?: () => void;
   /** 顶部切到「聚合」：Codex 经本地服务，用打开的全部供应商（其余接入设置沿用上次的）。 */
@@ -492,7 +498,7 @@ export function RelayScreen({
   const normalized = useMemo(() => normalizeSettings(form), [form]);
   const takenOverByGateway = normalized.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   const actualMode: CodexConnectionMode = takenOverByGateway ? "aggregate" : "direct";
-  // 顶部「聚合 / 直连」先切展示视图（聚合时点直连直接看直连列表，不立刻断开），真正点某家「使用」才切走。
+  // 顶部「聚合 / 直连」只切展示视图，不立刻改实际连接方式：聚合态点直连先看列表再点「使用」，直连态点聚合先看列表再点「切换到聚合」。
   const [viewMode, setViewMode] = useState<CodexConnectionMode>(actualMode);
   useEffect(() => {
     setViewMode(actualMode);
@@ -503,18 +509,18 @@ export function RelayScreen({
   const [showOtherAgents, setShowOtherAgents] = useShowOtherAgents("codex");
   const [detailProfileId, setDetailProfileId] = useState<string | null>(null);
   const [newProfileDraft, setNewProfileDraft] = useState<RelayProfile | null>(null);
-  // 新版「添加供应商」目录与表单弹窗（和 Claude 页共用 ProviderAdder，支持订阅登录、预设与自定义）。
-  const [poolAdding, setPoolAdding] = useState(false);
+  // 新版「添加供应商」目录与表单弹窗（和 Claude 页共用 ProviderAdder，支持订阅登录、粘贴 auth.json、预设与自定义）。
+  const [poolAdderStart, setPoolAdderStart] = useState<"catalog" | "paste-auth" | null>(null);
   useEffect(() => {
     if (!addDirectProviderRequested) return;
     setNewProfileDraft(null);
     setDetailProfileId(null);
-    setPoolAdding(true);
+    setPoolAdderStart("catalog");
     onRequestedProviderOpened();
   }, [addDirectProviderRequested, onRequestedProviderOpened]);
   useEffect(() => {
     if (!initialEditRelayId) return;
-    setPoolAdding(false);
+    setPoolAdderStart(null);
     setNewProfileDraft(null);
     setDetailProfileId(initialEditRelayId);
     onConsumedEditRelay?.();
@@ -535,6 +541,38 @@ export function RelayScreen({
     : null;
   const saveRelaySettings = async (next: BackendSettings) => {
     return actions.saveSettingsValue(next, true);
+  };
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const checkManagedCatalog = async () => {
+    if (catalogBusy || takenOverByGateway || normalized.relayProfilesEnabled) return;
+    setCatalogBusy(true);
+    const title = t("检查模型目录");
+    try {
+      const state = await releaseManagedCatalog(
+        (revision) => invoke("release_codex_model_catalog", { revision }),
+        (file) => appConfirm(
+          tf("当前模型列表来自 model-catalogs/{0}。只在 config.toml 中注释掉这一行 model_catalog_json，保留目录文件、当前模型和登录信息。重启 Codex 后按供应商原有方式加载模型。", [file]),
+          { title, confirmText: t("注释目录指针") },
+        ),
+      );
+      if (state === "cancelled") return;
+      await actions.showMessage(title, state === "released"
+        ? t("已注释目录指针。重启 Codex 后生效，取消该行注释可恢复。")
+        : t("没有找到当前供应商可解除的受管目录。外部目录和手写配置保持原样。"), "ok");
+    } catch (error) {
+      await actions.showMessage(title, t(error instanceof Error ? error.message : String(error)), "failed");
+    } finally {
+      setCatalogBusy(false);
+    }
+  };
+  const selfManage = async () => {
+    if (takenOverByGateway || !normalized.relayProfilesEnabled || actions.relaySwitching) return;
+    if (await appConfirm(t("保留当前配置并关闭供应商配置切换。已经写入的地址和模型目录不会自动还原，依赖本地转发的连接仍需运行 Codex++。关闭后可单独检查并解除受管模型目录。"), {
+      title: t("自行管理 Codex 配置"),
+      confirmText: t("关闭配置切换"),
+    })) {
+      await saveRelaySettings({ ...normalized, relayProfilesEnabled: false });
+    }
   };
   // 拖拽排序专用保存：松手时乐观写入表单，卡片立即落位；等 save_settings 回读
   // 会让卡片先弹回原位、保存完成后再整体跳一次。详情页保存与「配置切换」开关
@@ -616,7 +654,8 @@ export function RelayScreen({
       void actions.refreshRelayFiles();
     }
   }, [detailProfileId, newProfileDraft, normalized.activeRelayId]);
-  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdding(true); };
+  const openCatalog = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("catalog"); };
+  const openPasteAuthJson = () => { setNewProfileDraft(null); setDetailProfileId(null); setPoolAdderStart("paste-auth"); };
   const mode: CodexConnectionMode = viewMode;
   /** Codex 原生支持的协议（Responses / Chat）在直连模式下写进直连列表（后端会以引用同步给聚合模式，直连和聚合两边都立即可用）；
    *  聚合模式下则回退到共享池创建（#3409）：落点由当前「聚合 / 直连」模式决定，聚合模式里添加不再悄悄变成直连供应商。
@@ -746,35 +785,53 @@ export function RelayScreen({
           />
         </Suspense>
       ) : null}
-      {poolAdding ? (
+      {poolAdderStart ? (
         <Suspense fallback={null}>
           <PoolProviderAdder
             busy={poolBusy}
             directOnly={mode === "direct"}
             includeAgents={["codex"]}
             notify={actions.showMessage}
-            onClose={() => setPoolAdding(false)}
+            onClose={() => setPoolAdderStart(null)}
             onSubmitDraft={submitCodexFromAdder}
             payload={gatewayPayload}
             run={runGateway}
             scope="codex"
-            startWith="catalog"
+            startWith={poolAdderStart}
           />
         </Suspense>
       ) : null}
       {connection}
       <EnvConflictNotice envConflicts={envConflicts} actions={actions} />
       <SshRemoteLoopbackNotice notice={envConflicts?.sshRemoteLoopback ?? null} />
+      {gatewayPayload?.codexProxyPending ? (
+        <CxBanner
+          title={t("Codex 常驻代理尚未启动")}
+          detail={t("当前连接需要本地代理。若反复重连，可在此重新启动监听，保留供应商和登录设置。")}
+          icon={<ShieldAlert />}
+          tone="warn"
+        >
+          <button className="cx-secondary" disabled={poolBusy !== null}
+            onClick={() => void runGateway("start-helper", "start_configured_helper", {}, t("启动本地服务"))} type="button">
+            {poolBusy === "start-helper" ? t("正在启动…") : t("启动本地服务")}
+          </button>
+        </CxBanner>
+      ) : null}
       {!normalized.relayProfilesEnabled ? (
         <CxBanner
           detail={takenOverByGateway
             ? t("Codex++ 无法重新接入 Codex。重新开启只恢复配置写入能力，不会切换直连供应商或断开当前本地服务。")
-            : t("Codex++ 不会写入 Codex 的 config.toml / auth.json，直连供应商列表已隐藏。")}
+            : t("已停止自动切换供应商。当前配置仍保留，若模型列表受限，可检查本机受管目录。")}
           icon={<PowerOff />}
           title={t("供应商配置切换已关闭")}
           tone="warn"
         >
-          <button className="cx-primary" onClick={() => void saveRelaySettings({ ...normalized, relayProfilesEnabled: true })} type="button">{t("打开配置切换")}</button>
+          {!takenOverByGateway ? (
+            <button className="cx-secondary" disabled={catalogBusy} onClick={() => void checkManagedCatalog()} type="button">
+              {t("检查模型目录")}
+            </button>
+          ) : null}
+          <button className="cx-primary" disabled={catalogBusy} onClick={() => void saveRelaySettings({ ...normalized, relayProfilesEnabled: true })} type="button">{t("打开配置切换")}</button>
         </CxBanner>
       ) : null}
       {/* 供应商列表是这页的主体，放在最前面。连接方式（聚合 / 直连）和聚合时的默认模型在分区标题行右侧，
@@ -794,17 +851,24 @@ export function RelayScreen({
                   hiddenProviders={hiddenProviders}
                   mode={mode}
                   notify={actions.showMessage}
-                  onAggregate={() => {
-                    // 即使共享供应商池还是空的，也先切到聚合视图，让用户能直接在这里添加共享供应商（#3414）。
-                    setViewMode("aggregate");
-                    if (!takenOverByGateway) onConnectGateway?.();
-                  }}
+                  onAggregate={() => setViewMode("aggregate")}
                   onDirect={() => setViewMode("direct")}
                   payload={gatewayPayload}
                   run={runGateway}
                 />
               ) : null}
               <Menu label={t("更多供应商操作")}>
+                {takenOverByGateway ? (
+                  onDisconnectGateway ? (
+                    <MenuItem disabled={sharedConnecting || actions.relaySwitching} onClick={() => onDisconnectGateway()}>
+                      {t("预览断开并还原")}
+                    </MenuItem>
+                  ) : null
+                ) : (
+                  <MenuItem disabled={sharedConnecting || actions.relaySwitching} onClick={() => void selfManage()}>
+                    {t("自行管理 Codex 配置")}
+                  </MenuItem>
+                )}
                 {onManageGroups ? <MenuItem onClick={onManageGroups}>{t("管理模型组")}</MenuItem> : null}
                 {gatewayPayload?.pool.length ? (
                   <MenuItem
@@ -844,6 +908,8 @@ export function RelayScreen({
             onFormChange={saveRelaySettings}
             onShowOtherAgents={() => setShowOtherAgents(true)}
             onSwitchChatgptDirect={onSwitchChatgptDirect}
+            onConnectGateway={onConnectGateway}
+            onDisconnectGateway={onDisconnectGateway}
             onSwitchProfile={switchRelayProfileFromList}
             payload={gatewayPayload}
             profiles={visibleProfiles}
@@ -862,7 +928,7 @@ export function RelayScreen({
           run={runGateway}
         />
       ) : null}
-      {/* Codex 登录身份（ChatGPT 账号 / 本地账号 / 不登录）不常改，放在供应商列表后面。
+      {/* Codex 登录身份（ChatGPT 账号 / 纯 API）不常改，放在供应商列表后面。
           直连纯官方账号时，上方供应商列表已经直接选定了官方账号，不再重复放一层身份选择。 */}
       {shouldShowCodexLoginIdentity({
         relayProfilesEnabled: normalized.relayProfilesEnabled,
@@ -870,8 +936,15 @@ export function RelayScreen({
         activeOfficialDirect,
         localLoginEnabled: normalized.chatgptCompatEnabled === true,
       }) ? (
-        <NativeAuthControl form={normalized} onSave={(next) => void saveRelaySettings(next)} />
+        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={(next) => void saveRelaySettings(next)} />
       ) : null}
+      <SkydiveControl
+        chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}
+        codexAppSkipCloudSession={normalized.codexAppSkipCloudSession === true}
+        nativeAuthMode={normalized.chatgptCompatEnabled === true ? "local" : normalized.nativeAuthSelection?.mode}
+        onComputerUse={onComputerUse}
+      />
+      <SshProviderControl enabled={normalized.relayProfilesEnabled} />
       {/* 更多设置：都不常改，默认折起来放在列表下面。
           「切换时保留」对直连和网关都生效（网关重写 Codex 配置也走同一条切换流程，#3115）；
           配置切换关掉时承诺不写 config.toml / auth.json，这一项也就不显示。
@@ -902,10 +975,21 @@ export function RelayScreen({
                 />
               </CxRow>
             ) : null}
-            {takenOverByGateway && normalized.relayProfilesEnabled ? null : (
+            {takenOverByGateway && normalized.relayProfilesEnabled ? (
+              <CxRow
+                detail={t("先预览并还原接入前的直连配置，再关闭供应商配置切换。")}
+                title={t("自行管理 Codex 配置")}
+              >
+                {onDisconnectGateway ? (
+                  <button className="cx-secondary" disabled={sharedConnecting || actions.relaySwitching} onClick={() => onDisconnectGateway()} type="button">
+                    {t("预览断开并还原")}
+                  </button>
+                ) : null}
+              </CxRow>
+            ) : (
               <>
                 <CxRow
-                  detail={t("关闭后 Codex++ 不再写入 Codex 的 config.toml / auth.json；启动 Codex 时始终不会自动改这些文件。")}
+                  detail={t("关闭后不再自动改写供应商和模型目录，保留现有文件。需要恢复原生模型列表时，可在页顶检查受管目录。")}
                   title={t("供应商配置切换")}
                   tooltip={takenOverByGateway ? t("重新开启配置切换只恢复 Codex++ 写入 Codex 配置的能力，不会切换直连供应商或断开当前本地服务。") : undefined}
                 >

@@ -945,10 +945,6 @@ impl Default for DreamSkinThemeConfig {
         let mut extra_fields = Map::new();
         #[cfg(windows)]
         {
-            extra_fields.insert(
-                "image".to_string(),
-                Value::String("dream-reference.jpg".to_string()),
-            );
             extra_fields.insert("appearance".to_string(), Value::String("auto".to_string()));
             extra_fields.insert(
                 "art".to_string(),
@@ -962,10 +958,6 @@ impl Default for DreamSkinThemeConfig {
         }
         #[cfg(not(windows))]
         {
-            extra_fields.insert(
-                "image".to_string(),
-                Value::String("portal-hero.png".to_string()),
-            );
             extra_fields.insert(
                 "promoTitle".to_string(),
                 Value::String("感谢 Passion8 赞助".to_string()),
@@ -1472,6 +1464,10 @@ pub struct BackendSettings {
     /// 关闭时还原。默认关闭。
     #[serde(rename = "chatgptCompatEnabled", default)]
     pub chatgpt_compat_enabled: bool,
+    /// 改用 ChatGPT 账号（或供应商用不了）时上面的开关会关掉；这里记着「原来是开的」，切回纯 API 时照样打开（#3904）。
+    /// 用户在纯 API 下自己关掉就不再记。只由后端维护，普通设置表单改不了。
+    #[serde(rename = "chatgptCompatRestore", default, skip_serializing_if = "std::ops::Not::not")]
+    pub chatgpt_compat_restore: bool,
     /// 上面那个本地账号显示的名字、用户名、邮箱。留空用默认值（Local / local / local@codexplus.invalid）。
     #[serde(rename = "chatgptCompatName", default, skip_serializing_if = "String::is_empty")]
     pub chatgpt_compat_name: String,
@@ -1663,10 +1659,18 @@ pub struct BackendSettings {
     /// 输入框键入 `/` 时是否弹出 Skills 快捷条（#3634），默认开启。
     #[serde(rename = "codexAppSlashSkillsBar", default = "default_true")]
     pub codex_app_slash_skills_bar: bool,
-    // 默认关闭：撤下的那版会主动从 settings.json 删掉这个键，老用户升级后读不到，
-    // 若默认开启等于替他们重新打开一个从没同意过的行为。要开请显式勾选。
-    #[serde(rename = "codexAppForceChineseLocale", default)]
-    pub codex_app_force_chinese_locale: bool,
+    /// Codex 界面语言强制（旧版是「强制中文界面」布尔开关）：
+    /// - `off`（默认）：不修改；
+    /// - `system`：跟随系统语言（写入 localeOverride = null）；
+    /// - `zh-CN`：简体中文；
+    /// - `zh-TW`：繁体中文。
+    /// 兼容旧版布尔值：`true` → `zh-CN`、`false` → `off`（deserializer 内完成，无需迁移）。
+    #[serde(
+        rename = "codexAppForceChineseLocale",
+        default = "default_force_chinese_locale",
+        deserialize_with = "deserialize_force_chinese_locale"
+    )]
+    pub codex_app_force_chinese_locale: String,
     #[serde(
         rename = "codexAppTypingEffect",
         default = "default_typing_effect",
@@ -1732,6 +1736,8 @@ pub struct BackendSettings {
     pub codex_app_activity_overlay_right: bool,
     #[serde(rename = "codexAppCapacityAutoRetry", default)]
     pub codex_app_capacity_auto_retry: bool,
+    #[serde(rename = "codexAppQuotaAutoContinue", default)]
+    pub codex_app_quota_auto_continue: bool,
     #[serde(rename = "codexAppTurnRewind", default)]
     pub codex_app_turn_rewind: bool,
     /// 大肥鱼（旧版鲸鱼挂件）的余额查询方式：`auto` / `custom` / `off`。
@@ -1827,10 +1833,16 @@ pub struct BackendSettings {
         deserialize_with = "deserialize_image_overlay_fit_mode"
     )]
     pub codex_app_image_overlay_fit_mode: String,
+    /// None 兼容引入可选安装前的档案。显式卸载后，即使保留了自定义主题也不再加载运行时。
+    #[serde(rename = "codexAppDreamSkinInstalled", default, skip_serializing_if = "Option::is_none")]
+    pub codex_app_dream_skin_installed: Option<bool>,
     #[serde(rename = "codexAppDreamSkinEnabled", default)]
     pub codex_app_dream_skin_enabled: bool,
     #[serde(rename = "codexAppDreamSkinPaused", default)]
     pub codex_app_dream_skin_paused: bool,
+    /// 用户删除或就地替换内置默认主题后隐藏它，可在皮肤页「恢复内置主题」找回（#3888）。
+    #[serde(rename = "codexAppDreamSkinBuiltinHidden", default)]
+    pub codex_app_dream_skin_builtin_hidden: bool,
     #[serde(
         rename = "codexAppDreamSkinTheme",
         default = "default_dream_skin_theme",
@@ -1903,6 +1915,8 @@ pub struct BackendSettings {
     pub weixin_connect_allow_from: String,
     #[serde(rename = "weixinConnectAllowOutboundAttachments", default)]
     pub weixin_connect_allow_outbound_attachments: bool,
+    #[serde(rename = "weixinConnectOutboundScope", default)]
+    pub weixin_connect_outbound_scope: crate::connect::outbound::OutboundScope,
     #[serde(rename = "weixinConnectRouteTag", default)]
     pub weixin_connect_route_tag: String,
     #[serde(rename = "weixinConnectWorkDir", default)]
@@ -1965,7 +1979,7 @@ pub struct BackendSettings {
     /// 上游明确额度耗尽或登录失效时不重试（#3229）。
     #[serde(rename = "protocolProxyAutoRetry", default)]
     pub protocol_proxy_auto_retry: bool,
-    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，但累计退避等待固定最多 120 秒。
+    /// 最多自动重试次数（不含首次请求）。0 表示不限制次数，仍受累计退避等待上限约束。
     #[serde(
         rename = "protocolProxyAutoRetryMaxAttempts",
         default = "default_protocol_proxy_auto_retry_max_attempts"
@@ -1984,8 +1998,14 @@ pub struct BackendSettings {
         default = "default_protocol_proxy_auto_retry_interval_seconds"
     )]
     pub protocol_proxy_auto_retry_interval_seconds: u64,
+    /// 单个请求自动重试的累计退避等待上限（秒），不含每次上游请求耗时。
+    #[serde(
+        rename = "protocolProxyAutoRetryTotalWaitSeconds",
+        default = "default_protocol_proxy_auto_retry_total_wait_seconds"
+    )]
+    pub protocol_proxy_auto_retry_total_wait_seconds: u64,
     /// 上游直接返回这些 HTTP 状态码时由代理退避重发（Retry-After 优先），
-    /// 与重试次数和固定 120 秒累计退避上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
+    /// 与重试次数和累计退避等待上限共用。默认空列表：HTTP 错误一律直接交给 Codex，
     /// 需要的用户自行加入 429 等（issue #2653）。
     #[serde(
         rename = "protocolProxyAutoRetryStatusCodes",
@@ -2065,6 +2085,7 @@ impl Default for BackendSettings {
             thread_model_follow_switch_enabled: false,
             keep_projects_without_account: false,
             chatgpt_compat_enabled: false,
+            chatgpt_compat_restore: false,
             chatgpt_compat_name: String::new(),
             chatgpt_compat_username: String::new(),
             chatgpt_compat_email: String::new(),
@@ -2117,7 +2138,7 @@ impl Default for BackendSettings {
             codex_app_paste_fix: false,
             codex_app_prompt_args: true,
             codex_app_slash_skills_bar: true,
-            codex_app_force_chinese_locale: false,
+            codex_app_force_chinese_locale: default_force_chinese_locale(),
             codex_app_typing_effect: default_typing_effect(),
             codex_app_thread_id_badge: false,
             codex_app_conversation_view: false,
@@ -2137,6 +2158,7 @@ impl Default for BackendSettings {
             codex_app_pet_real_mouse_look: false,
             codex_app_activity_overlay_right: false,
             codex_app_capacity_auto_retry: false,
+            codex_app_quota_auto_continue: false,
             codex_app_turn_rewind: false,
             codex_app_whale_balance_protocol: default_whale_balance_protocol(),
             codex_app_whale_balance_path: String::new(),
@@ -2161,8 +2183,10 @@ impl Default for BackendSettings {
             codex_app_image_overlay_path: String::new(),
             codex_app_image_overlay_opacity: default_image_overlay_opacity(),
             codex_app_image_overlay_fit_mode: default_image_overlay_fit_mode(),
+            codex_app_dream_skin_installed: None,
             codex_app_dream_skin_enabled: false,
             codex_app_dream_skin_paused: false,
+            codex_app_dream_skin_builtin_hidden: false,
             codex_app_dream_skin_theme: default_dream_skin_theme(),
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
@@ -2179,6 +2203,7 @@ impl Default for BackendSettings {
             weixin_connect_account_id: String::new(),
             weixin_connect_allow_from: String::new(),
             weixin_connect_allow_outbound_attachments: false,
+            weixin_connect_outbound_scope: Default::default(),
             weixin_connect_route_tag: String::new(),
             weixin_connect_work_dir: String::new(),
             weixin_connect_model: String::new(),
@@ -2207,6 +2232,8 @@ impl Default for BackendSettings {
                 PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION,
             protocol_proxy_auto_retry_interval_seconds:
                 default_protocol_proxy_auto_retry_interval_seconds(),
+            protocol_proxy_auto_retry_total_wait_seconds:
+                default_protocol_proxy_auto_retry_total_wait_seconds(),
             protocol_proxy_auto_retry_status_codes:
                 default_protocol_proxy_auto_retry_status_codes(),
             protocol_proxy_auto_retry_mode: default_protocol_proxy_auto_retry_mode(),
@@ -2222,6 +2249,16 @@ impl Default for BackendSettings {
 }
 
 impl BackendSettings {
+    pub fn dream_skin_installed(&self) -> bool {
+        // 兼容已发布的增强开关和旧版换肤链接：显式启用本身也表示用户选择了皮肤。
+        self.codex_app_dream_skin_enabled || self.codex_app_dream_skin_installed.unwrap_or_else(|| {
+            self.codex_app_dream_skin_paused
+                || !self.codex_app_dream_skin_image_path.trim().is_empty()
+                || self.codex_app_dream_skin_theme != default_dream_skin_theme()
+                || self.codex_app_dream_skin_theme_config != DreamSkinThemeConfig::default()
+        })
+    }
+
     pub fn native_model_modules_requested(&self) -> bool {
         self.enhancements_enabled && (self.codex_app_native_fast_unlock
             || self.codex_app_native_predictions)
@@ -2475,6 +2512,29 @@ pub fn normalize_typing_effect(value: &str) -> String {
     }
 }
 
+pub fn default_force_chinese_locale() -> String {
+    "off".to_string()
+}
+
+pub fn normalize_force_chinese_locale(value: &str) -> String {
+    valid_force_chinese_locale(value)
+        .map(str::to_owned)
+        .unwrap_or_else(default_force_chinese_locale)
+}
+
+fn valid_force_chinese_locale(value: &str) -> Option<&str> {
+    matches!(value, "off" | "system" | "zh-CN" | "zh-TW").then_some(value)
+}
+
+fn parse_force_chinese_locale(value: &Value) -> Option<&str> {
+    // 旧版设置文件和仍在运行的旧客户端都使用布尔值，true 表示强制简中。
+    match value {
+        Value::Bool(true) => Some("zh-CN"),
+        Value::Bool(false) => Some("off"),
+        _ => value.as_str().and_then(valid_force_chinese_locale),
+    }
+}
+
 pub fn default_stepwise_api_key_env() -> String {
     "CODEX_STEPWISE_API_KEY".to_string()
 }
@@ -2546,22 +2606,10 @@ fn default_dream_skin_schema_version() -> u8 {
     1
 }
 
-#[cfg(windows)]
 fn default_dream_skin_id() -> String {
-    "preset-arina-hashimoto".to_string()
+    "dream-neutral".to_string()
 }
 
-#[cfg(not(windows))]
-fn default_dream_skin_id() -> String {
-    "custom-1784123441349".to_string()
-}
-
-#[cfg(windows)]
-fn default_dream_skin_name() -> String {
-    "桥本有菜".to_string()
-}
-
-#[cfg(not(windows))]
 fn default_dream_skin_name() -> String {
     "Dream Skin".to_string()
 }
@@ -2736,7 +2784,7 @@ pub fn default_protocol_proxy_auto_retry_max_attempts() -> u32 {
 }
 
 /// `protocolProxyAutoRetryMaxAttempts` 的当前语义版本。版本 0 / 缺失表示旧配置，
-/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍固定封顶 120 秒）。
+/// 当时 0 次重试代表禁用重试；版本 1 起 0 表示不限次数（累计等待仍受单独上限约束）。
 pub const PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION: u32 = 1;
 
 pub fn clamp_protocol_proxy_auto_retry_max_attempts(value: u32) -> u32 {
@@ -2749,6 +2797,16 @@ pub fn default_protocol_proxy_auto_retry_interval_seconds() -> u64 {
 
 pub fn clamp_protocol_proxy_auto_retry_interval_seconds(value: u64) -> u64 {
     value.min(30)
+}
+
+pub const PROTOCOL_PROXY_AUTO_RETRY_TOTAL_WAIT_SECONDS_MAX: u64 = 3_600;
+
+pub fn default_protocol_proxy_auto_retry_total_wait_seconds() -> u64 {
+    120
+}
+
+pub fn clamp_protocol_proxy_auto_retry_total_wait_seconds(value: u64) -> u64 {
+    value.clamp(1, PROTOCOL_PROXY_AUTO_RETRY_TOTAL_WAIT_SECONDS_MAX)
 }
 
 /// 默认不重试任何 HTTP 状态码：HTTP 错误重试曾按使用反馈整体下线（bd4e90d1），
@@ -2936,6 +2994,16 @@ where
         .as_str()
         .map(normalize_typing_effect)
         .unwrap_or_else(default_typing_effect))
+}
+
+fn deserialize_force_chinese_locale<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(parse_force_chinese_locale(&value)
+        .map(str::to_owned)
+        .unwrap_or_else(default_force_chinese_locale))
 }
 
 fn deserialize_stepwise_protocol<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -3420,7 +3488,7 @@ impl SettingsStore {
         write_retention_fields(&mut raw, &settings.session_retention_policies)?;
         raw.remove("revision");
         let bytes = serialize_settings_bounded(&raw)?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         settings.settings_revision = settings_revision(Some(&bytes));
         Ok(settings)
     }
@@ -3525,13 +3593,13 @@ impl SettingsStore {
         let bytes = self.prepare_save_bytes(settings)?;
         let committed = settings_revision(Some(&bytes));
         prepare(&committed)?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         if let Err(error) = publish(&committed) {
             if self.revision()? != committed {
                 anyhow::bail!("关联产物发布失败：{error}；设置已被外部修改，未覆盖新数据");
             }
             match before {
-                Some(bytes) => atomic_write(&self.path, &bytes)?,
+                Some(bytes) => atomic_write_secret(&self.path, &bytes)?,
                 None => { fs::remove_file(&self.path)?; },
             }
             return Err(error).context("关联产物发布失败，设置已恢复");
@@ -3617,7 +3685,7 @@ impl SettingsStore {
         match snapshot {
             Some(bytes) => {
                 validate_settings_snapshot(bytes)?;
-                atomic_write(&self.path, bytes)
+                atomic_write_secret(&self.path, bytes)
             }
             None => match fs::remove_file(&self.path) {
                 Ok(()) => Ok(()),
@@ -3695,9 +3763,25 @@ impl SettingsStore {
             Value::Bool(candidate.usage_history_enabled),
         );
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
-        let mut settings = normalize_settings_config_sections(
-            candidate,
-        );
+        if candidate.relay_profiles.is_empty() && existing_profile_count > 0 {
+            anyhow::bail!(
+                "拒绝写入 settings：本次更新会把供应商列表从 {} 条清空为 0 条，已保持原文件不变",
+                existing_profile_count
+            );
+        }
+        let mut settings = normalize_settings_config_sections(candidate);
+        // 保持 sparse patch 语义（不注入未修改的默认键，也不把派生 configContents 回写进顶层），
+        // 同时清理顶层 relayProfiles 中 noAuth=true 残留的明文凭据，避免与 tools.codex 分叉。
+        if let Some(profiles) = raw.get_mut("relayProfiles").and_then(Value::as_array_mut) {
+            for item in profiles.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if obj.get("noAuth") == Some(&Value::Bool(true)) {
+                        obj.remove("apiKey");
+                        obj.insert("authContents".to_string(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
         raw.insert(
             "relayCommonConfigContents".to_string(),
             Value::String(settings.relay_common_config_contents.clone()),
@@ -3733,7 +3817,7 @@ impl SettingsStore {
         raw.remove("revision");
         update_weixin_outbound_revision(&mut raw, &original_raw);
         let bytes = serialize_settings_bounded(&Value::Object(raw))?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         settings.settings_revision = settings_revision(Some(&bytes));
         Ok(settings)
     }
@@ -3807,6 +3891,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     let changed = [
         "weixinConnectEnabled",
         "weixinConnectAllowOutboundAttachments",
+        "weixinConnectOutboundScope",
         "weixinConnectAllowFrom",
         "weixinConnectWorkDir",
         "weixinConnectAccountId",
@@ -3816,6 +3901,7 @@ fn update_weixin_outbound_revision(next: &mut Map<String, Value>, previous: &Map
     ].into_iter().any(|key| {
         let default = match key {
             "weixinConnectEnabled" | "weixinConnectAllowOutboundAttachments" => Value::Bool(false),
+            "weixinConnectOutboundScope" => Value::String("workspace".into()),
             "weixinConnectBaseUrl" => Value::String(crate::connect::DEFAULT_WEIXIN_BASE_URL.to_string()),
             _ => Value::String(String::new()),
         };
@@ -4031,6 +4117,15 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::from(clamp_protocol_proxy_auto_retry_interval_seconds(value)),
         );
     }
+    if let Some(value) = source
+        .get("protocolProxyAutoRetryTotalWaitSeconds")
+        .and_then(Value::as_u64)
+    {
+        target.insert(
+            "protocolProxyAutoRetryTotalWaitSeconds".to_string(),
+            Value::from(clamp_protocol_proxy_auto_retry_total_wait_seconds(value)),
+        );
+    }
     if let Some(items) = source
         .get("protocolProxyAutoRetryStatusCodes")
         .and_then(Value::as_array)
@@ -4128,8 +4223,16 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
     merge_bool_setting(target, source, "codexAppSlashSkillsBar");
-    merge_bool_setting(target, source, "codexAppForceChineseLocale");
-    if let Some(value @ ("" | "zh" | "en")) =
+    if let Some(value) = source
+        .get("codexAppForceChineseLocale")
+        .and_then(parse_force_chinese_locale)
+    {
+        target.insert(
+            "codexAppForceChineseLocale".to_string(),
+            Value::String(value.to_string()),
+        );
+    }
+    if let Some(value @ ("" | "zh" | "zh-TW" | "en")) =
         source.get("uiLanguage").and_then(Value::as_str)
     {
         target.insert("uiLanguage".to_string(), Value::String(value.to_string()));
@@ -4189,6 +4292,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppPetRealMouseLook");
     merge_bool_setting(target, source, "codexAppActivityOverlayRight");
     merge_bool_setting(target, source, "codexAppCapacityAutoRetry");
+    merge_bool_setting(target, source, "codexAppQuotaAutoContinue");
     merge_bool_setting(target, source, "codexAppTurnRewind");
     if let Some(value @ ("auto" | "custom" | "off")) =
         source.get("codexAppWhaleBalanceProtocol").and_then(Value::as_str)
@@ -4371,8 +4475,13 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(normalize_image_overlay_fit_mode(value)),
         );
     }
+    merge_bool_setting(target, source, "codexAppDreamSkinInstalled");
     merge_bool_setting(target, source, "codexAppDreamSkinEnabled");
+    if source.get("codexAppDreamSkinEnabled") == Some(&Value::Bool(true)) {
+        target.insert("codexAppDreamSkinInstalled".into(), Value::Bool(true));
+    }
     merge_bool_setting(target, source, "codexAppDreamSkinPaused");
+    merge_bool_setting(target, source, "codexAppDreamSkinBuiltinHidden");
     if let Some(value) = source.get("codexAppDreamSkinTheme").and_then(Value::as_str) {
         target.insert(
             "codexAppDreamSkinTheme".to_string(),
@@ -4431,6 +4540,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "weixinConnectEnabled");
     merge_bool_setting(target, source, "weixinConnectAllowOutboundAttachments");
     for key in [
+        "weixinConnectOutboundScope",
         "weixinConnectBaseUrl",
         "weixinConnectToken",
         "weixinConnectAccountId",
@@ -4689,13 +4799,29 @@ fn settings_revision(bytes: Option<&[u8]>) -> String {
         .unwrap_or_else(|| "missing".to_string())
 }
 
+fn persisted_profile_matches(old: &RelayProfile, candidate: &RelayProfile) -> bool {
+    if old == candidate {
+        return true;
+    }
+    // `base_url` / `api_key` / `model` 标记了 `skip_serializing`，前端回传时可能带上派生值，
+    // 只要最终落盘的持久字段与原存档完全一致，就视为未改动旧快照（#3930）。
+    matches!(
+        (serde_json::to_value(old), serde_json::to_value(candidate)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
 fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>) -> anyhow::Result<()> {
     let previous: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
     for profile in &settings.relay_profiles {
         let mut normalized = profile.clone();
         if let Err(error) = crate::relay_config::normalize_relay_profile_for_storage(&mut normalized) {
             // 旧的不支持快照允许原样保留，不能阻断用户修改无关设置。
-            if previous.relay_profiles.iter().any(|old| old.id == profile.id && old == profile) {
+            if previous
+                .relay_profiles
+                .iter()
+                .any(|old| old.id == profile.id && persisted_profile_matches(old, profile))
+            {
                 continue;
             }
             if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key
@@ -4776,6 +4902,10 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "anthropicImpersonateClaudeCode",
     "anthropicThinkingMode",
     "accounts",
+    "modelProtocols",
+    "directOnly",
+    "gatewayProxy",
+    "accountId",
 ];
 
 fn preserve_unknown_settings_fields(
@@ -4897,6 +5027,9 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         USAGE_HISTORY_MIN_STORAGE_MIB,
         USAGE_HISTORY_MAX_STORAGE_MIB,
     );
+    settings.usage_history_precise_days = settings
+        .usage_history_precise_days
+        .clamp(1, USAGE_HISTORY_MAX_PRECISE_DAYS);
     settings.dictation.normalize();
     settings.web_search.normalize();
     settings.claude_app_bash_timeout.normalize();
@@ -4920,6 +5053,8 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
         settings.codex_app_whale_balance_scale = default_whale_balance_scale();
     }
     settings.codex_app_typing_effect = normalize_typing_effect(&settings.codex_app_typing_effect);
+    settings.codex_app_force_chinese_locale =
+        normalize_force_chinese_locale(&settings.codex_app_force_chinese_locale);
     settings.ccs_db_path = settings.ccs_db_path.trim().to_string();
     settings.ccs_import_sources.retain(|id, _| settings.relay_profiles.iter().any(|profile| &profile.id == id));
     let (common, extracted_context) =
@@ -5019,6 +5154,10 @@ fn normalize_settings_config_sections(mut settings: BackendSettings) -> BackendS
     settings.protocol_proxy_auto_retry_interval_seconds =
         clamp_protocol_proxy_auto_retry_interval_seconds(
             settings.protocol_proxy_auto_retry_interval_seconds,
+        );
+    settings.protocol_proxy_auto_retry_total_wait_seconds =
+        clamp_protocol_proxy_auto_retry_total_wait_seconds(
+            settings.protocol_proxy_auto_retry_total_wait_seconds,
         );
     settings.protocol_proxy_auto_retry_mode =
         normalize_protocol_proxy_auto_retry_mode(&settings.protocol_proxy_auto_retry_mode);
@@ -5169,6 +5308,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     atomic_write_with(path, |file| file.write_all(bytes))
 }
 
+/// 敏感文件原子写入：在 Unix 上创建临时文件时即强制 `0o600`，且替换前始终收紧为 `0o600`
+/// （绝不继承原文件更宽的 `0o644` 权限）。
+pub fn atomic_write_secret(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    atomic_write_stream_inner(path, |file| file.write_all(content), false, true)
+}
+
 /// 流式原子写入：内容由 `write_contents` 直接写进临时文件，调用方不必先把
 /// 完整字节拼在内存里。大文件（如历史会话的 rollout JSONL）走这条路径。
 pub fn atomic_write_with(
@@ -5181,7 +5326,16 @@ pub fn atomic_write_with(
 pub(crate) fn atomic_write_stream(
     path: &Path,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+    preserve_windows_dacl: bool,
+) -> anyhow::Result<()> {
+    atomic_write_stream_inner(path, write_contents, preserve_windows_dacl, false)
+}
+
+fn atomic_write_stream_inner(
+    path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
     _preserve_windows_dacl: bool,
+    secret: bool,
 ) -> anyhow::Result<()> {
     // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
     // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
@@ -5193,22 +5347,30 @@ pub(crate) fn atomic_write_stream(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(target) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", target.display()));
+    // 保留原文件权限：临时文件默认权限不一定和它一致；敏感文件强制 0o600，绝不放宽。
+    let existing_permissions = if secret {
+        None
+    } else {
+        match fs::metadata(target) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read permissions for {}", target.display()));
+            }
         }
     };
     let temp_path = temp_path_for(target);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(permissions) = &existing_permissions {
+    {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(permissions.mode() & 0o600);
+        if secret {
+            options.mode(0o600);
+        } else if let Some(permissions) = &existing_permissions {
+            options.mode(permissions.mode() & 0o600);
+        }
     }
     // 创建失败时临时路径不属于本次写入，不能进入下方的失败清理。
     let mut temp_file = options.open(&temp_path)
@@ -5237,8 +5399,21 @@ pub(crate) fn atomic_write_stream(
                 return Err(error);
             }
         }
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        } else if let Some(permissions) = existing_permissions {
+            temp_file.set_permissions(permissions)?;
+        }
+        #[cfg(not(unix))]
         if let Some(permissions) = existing_permissions {
             temp_file.set_permissions(permissions)?;
         }
@@ -5384,6 +5559,7 @@ mod tests {
     fn retry_and_upstream_timeout_settings_default_clamp_and_round_trip() {
         let defaults = BackendSettings::default();
         assert_eq!(defaults.protocol_proxy_auto_retry_max_attempts, 5);
+        assert_eq!(defaults.protocol_proxy_auto_retry_total_wait_seconds, 120);
         assert_eq!(
             defaults.protocol_proxy_auto_retry_attempts_version,
             PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
@@ -5410,6 +5586,7 @@ mod tests {
         }
         let legacy: BackendSettings = serde_json::from_value(legacy).unwrap();
         assert_eq!(legacy.protocol_proxy_auto_retry_attempts_version, 0);
+        assert_eq!(legacy.protocol_proxy_auto_retry_total_wait_seconds, 120);
         assert_eq!(legacy.upstream_connect_timeout_secs, 5);
         assert_eq!(legacy.upstream_stream_idle_timeout_secs, 300);
 
@@ -5418,11 +5595,13 @@ mod tests {
         let updated = store
             .update(json!({
                 "protocolProxyAutoRetryMaxAttempts": 0,
+                "protocolProxyAutoRetryTotalWaitSeconds": 3600,
                 "upstreamConnectTimeoutSecs": 0,
                 "upstreamStreamIdleTimeoutSecs": 36_000,
             }))
             .unwrap();
         assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 0);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 3600);
         assert_eq!(
             updated.protocol_proxy_auto_retry_attempts_version,
             PROTOCOL_PROXY_AUTO_RETRY_ATTEMPTS_VERSION
@@ -5433,11 +5612,13 @@ mod tests {
         let updated = store
             .update(json!({
                 "protocolProxyAutoRetryMaxAttempts": 99,
+                "protocolProxyAutoRetryTotalWaitSeconds": 9999,
                 "upstreamConnectTimeoutSecs": 500,
                 "upstreamStreamIdleTimeoutSecs": 1,
             }))
             .unwrap();
         assert_eq!(updated.protocol_proxy_auto_retry_max_attempts, 20);
+        assert_eq!(updated.protocol_proxy_auto_retry_total_wait_seconds, 3600);
         assert_eq!(updated.upstream_connect_timeout_secs, 300);
         assert_eq!(updated.upstream_stream_idle_timeout_secs, 30);
         let stored = fs::read_to_string(dir.path().join("settings.json")).unwrap();
@@ -5608,6 +5789,27 @@ mod tests {
         full.usage_history_storage_mib = 1;
         store.save(&full).unwrap();
         assert_eq!(store.load().unwrap().usage_history_storage_mib, USAGE_HISTORY_MIN_STORAGE_MIB);
+    }
+
+    #[test]
+    fn usage_history_precise_days_is_clamped_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, br#"{"usageHistoryEnabled":true}"#).unwrap();
+        let store = SettingsStore::new(path);
+        let mut full = store.load().unwrap();
+        for (input, expected) in [
+            (0, 1),
+            (400, USAGE_HISTORY_MAX_PRECISE_DAYS),
+            (60, 60),
+            (1, 1),
+            (USAGE_HISTORY_MAX_PRECISE_DAYS, USAGE_HISTORY_MAX_PRECISE_DAYS),
+        ] {
+            full.usage_history_precise_days = input;
+            store.save(&full).unwrap();
+            full = store.load().unwrap();
+            assert_eq!(full.usage_history_precise_days, expected);
+        }
     }
 
     #[test]
@@ -5819,7 +6021,7 @@ mod tests {
         assert!(settings.relay_profiles_enabled);
         assert!(settings.enhancements_enabled);
         assert!(settings.codex_app_plugin_marketplace_unlock);
-        assert!(!settings.codex_app_force_chinese_locale);
+        assert_eq!(settings.codex_app_force_chinese_locale, "off");
         assert!(!settings.codex_app_thread_id_badge);
         assert!(!settings.codex_goals_enabled);
         assert!(settings.codex_app_path.is_empty());
@@ -8073,6 +8275,78 @@ experimental_bearer_token = "sk-existing""#
             .update(json!({ "codexAppSessionDeleteSkipConfirm": false }))
             .unwrap();
         assert!(!store.load().unwrap().codex_app_session_delete_skip_confirm);
+    }
+
+    #[test]
+    fn save_unrelated_setting_preserves_untouched_legacy_gateway_snapshot_with_hydrated_skip_serializing_fields() {
+        // #3930：磁盘上残留未激活的旧网关快照时，前端回传设置了 skip_serializing 字段的同一份快照，
+        // 修改无关设置（如 activeTool）不能被整份拒绝；真正篡改旧快照的持久字段仍必须拦截。
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let legacy_config = "model_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://127.0.0.1:57321/gw/codex/v1\"\nwire_api = \"responses\"\n";
+        let raw = json!({
+            "activeTool": "claude",
+            "activeRelayId": "healthy",
+            "relayProfiles": [
+                {
+                    "id": "healthy",
+                    "name": "正常直连",
+                    "upstreamBaseUrl": "https://api.example.com/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "apiKeys": [{ "id": "default", "name": "默认", "apiKey": "sk-healthy" }],
+                    "activeApiKeyId": "default"
+                },
+                {
+                    "id": "relay-legacy-gw",
+                    "name": "系统默认",
+                    "upstreamBaseUrl": "http://127.0.0.1:57321/gw/codex/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "configContents": legacy_config,
+                    "authContents": "{\"OPENAI_API_KEY\":\"cpx_stale_token\"}",
+                    "useCommonConfig": true
+                }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.active_tool, crate::tools::ToolId::Claude);
+        // 模拟前端 normalizeSettings / normalizeRelayProfile 回填 skip_serializing 派生字段。
+        let legacy = loaded
+            .relay_profiles
+            .iter_mut()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap();
+        legacy.base_url = "http://127.0.0.1:57321/gw/codex/v1".to_string();
+        legacy.api_key = "cpx_stale_token".to_string();
+        legacy.model = "gpt-5.4".to_string();
+        loaded.active_tool = crate::tools::ToolId::Codex;
+
+        store
+            .save(&loaded)
+            .expect("修改无关设置时应保留未改动持久字段的旧网关快照");
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.active_tool, crate::tools::ToolId::Codex);
+        assert!(reloaded
+            .relay_profiles
+            .iter()
+            .any(|item| item.id == "relay-legacy-gw"));
+
+        // 若调用方真正修改了旧无效快照的持久字段且仍未修复成合法直连配置，仍应拒绝保存。
+        let mut mutated = reloaded.clone();
+        mutated
+            .relay_profiles
+            .iter_mut()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap()
+            .name = "改名但仍无效".to_string();
+        assert!(
+            store.save(&mutated).is_err(),
+            "真正改动了旧无效快照的持久字段时仍应拒绝保存"
+        );
     }
 
 }

@@ -42,13 +42,13 @@ test("齿轮中的 Codex 分类随可用性切换，Agent 标签和全局管理�
   assert.ok(!ui.settingsModeRoutes.has("computerUse"));
   assert.ok(ui.globalNavigationRoutes.includes("settings") && !ui.globalNavigationRoutes.includes("agentSettings"));
   assert.ok(ui.managementNavigationRoutes.includes("computerUse"));
-  assert.deepEqual(ui.gatewayNavigationRoutes, ["gateway", "gatewayRouting"]);
+  assert.deepEqual(ui.gatewayNavigationRoutes, ["hub", "gateway", "gatewayRouting"]);
   for (const tool of ["codex", "claude", "claude-desktop", "grok"]) {
     assert.ok(ui.agentRoutes(tool).every((id: string) => !ui.settingsModeRoutes.has(id) && !ui.globalNavigationRoutes.includes(id)), tool);
   }
 });
 
-test("Computer Use 只在 macOS 主侧栏出现，位于 MCP 与会话之间，点击能到达对应页面", () => {
+test("Computer Use 只在 macOS 主侧栏出现，紧跟在「工具与提示词」后面，点击能到达对应页面", () => {
   for (const userAgent of ["Macintosh; Intel Mac OS X", "Windows NT 10.0", "X11; Linux x86_64"]) {
     const ui = gatewayUI(undefined, { userAgent });
     const navigated: string[] = [];
@@ -59,7 +59,7 @@ test("Computer Use 只在 macOS 主侧栏出现，位于 MCP 与会话之间，�
     const labels = nodes(tree).filter(n => n.props.onClick).map(n => text(n.props.children));
     // FastAiApi 发行版在所有平台隐藏 Computer Use 入口（见 fastaiapi/navigation.ts）。
     assert.ok(!labels.includes("Computer Use"), userAgent);
-    assert.ok(labels.indexOf("工具与提示词") + 1 === labels.indexOf("会话"), userAgent);
+    assert.ok(labels.indexOf("本地服务") + 1 === labels.indexOf("工具与提示词"), userAgent);
     assert.deepEqual(navigated, []);
   }
 });

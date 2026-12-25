@@ -206,12 +206,14 @@ fn view_flattens_turn_history_in_display_order() {
 #[test]
 fn offline_view_reads_sidecar_thread() {
     let thread = json!({
-        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m",
+        "id": "thread-2", "name": null, "preview": "第一句话", "cwd": "/w", "model": "m", "reasoningEffort": "medium",
         "turns": [{ "id": "t1", "status": "completed", "items": [{ "type": "userMessage", "content": [{ "type": "text", "text": "第一句话" }] }] }]
     });
     let view = build_offline_view(&thread);
     assert_eq!(view["live"], false);
     assert_eq!(view["title"], "第一句话", "没有名字时用 preview");
+    assert_eq!(view["controls"]["model"], "m");
+    assert_eq!(view["controls"]["effort"], "medium");
     assert_eq!(view["turns"][0]["items"][0]["text"], "第一句话");
     assert_eq!(view["requests"], json!([]));
 }
@@ -749,7 +751,7 @@ fn current_controls_prefer_thread_settings() {
         },
         "latestCollaborationMode": { "mode": "plan", "settings": {} }
     });
-    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "collaborationMode": "plan" }));
+    assert_eq!(current_controls(&state), json!({ "model": "gpt-6-luna", "effort": "high", "serviceTier": null, "permissionMode": "full-access", "sandbox": "danger-full-access", "collaborationMode": "plan" }));
     // 会话设置还没下发时退回 latest*
     let fresh = json!({ "latestModel": "mock-model", "latestReasoningEffort": null });
     assert_eq!(current_controls(&fresh)["model"], "mock-model");
@@ -966,8 +968,11 @@ fn background_permission_presets_map_to_sandbox_policies() {
 #[test]
 fn sending_prefers_native_then_legacy_then_background_without_navigation() {
     let service = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/remote_control/service.rs")).unwrap();
-    // send() 转给 send_with()（带附件的那个），检查真正干活的那个。
-    let send = &service[service.find("pub async fn send_with(").unwrap()..];
+    // send() 转给 send_with() 再转给 send_with_id()，检查真正干活的那个。
+    let send_with = &service[service.find("pub async fn send_with(").unwrap()..];
+    let send_with = &send_with[..send_with.find("\n    }\n").unwrap()];
+    assert!(send_with.contains("self.send_with_id("));
+    let send = &service[service.find("pub(crate) async fn send_with_id(").unwrap()..];
     let send = &send[..send.find("\n    }\n").unwrap()];
     assert!(!send.contains("open_thread"), "发消息不能让桌面打开会话");
     assert!(send.find("desktop_for").unwrap() < send.find("self.follower").unwrap());
@@ -978,7 +983,7 @@ fn sending_prefers_native_then_legacy_then_background_without_navigation() {
     let page = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/remote-control/index.html")).unwrap();
     assert!(!page.contains("正在桌面打开会话…\");\n      await api(\"POST\", `/threads/${state.current}/messages`"), "发消息时不再提示打开桌面");
     assert!(page.contains("后台运行中"), "后台会话有自己的状态");
-    assert!(page.contains("message.type === \"closed\" && message.reconnect"), "推送来源换了要重连");
+    assert!(page.contains("message?.type === \"closed\" && message.reconnect"), "推送来源换了要重连");
 }
 
 /// 附件：图片作为 localImage，文件照桌面的「# Files mentioned by the user:」写法列路径；视图里再拆回来。
@@ -1298,11 +1303,13 @@ fn thread_markdown_image_extraction_and_validation() {
     let canonical_jpg = jpg.canonicalize().unwrap();
     let canonical_png = png.canonicalize().unwrap();
 
-    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), None), None, "缺少会话 cwd 时不得放行工作区外任意本地图片");
+    assert_eq!(resolve_local_image_path(&format!("<{}>", jpg.display()), Some(dir.path())), Some(canonical_jpg.clone()));
     assert_eq!(resolve_local_image_path("鹈鹕/计算器-123×999.jpg", Some(dir.path())), Some(canonical_jpg.clone()));
-    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), Some(dir.path())), Some(canonical_jpg.clone()));
+    assert_eq!(resolve_local_image_path(&format!("file://{}", jpg.display()), None), None, "无 cwd 边界时拒绝 file:// 本地图片");
     assert_eq!(resolve_local_image_path("https://example.com/a.jpg", None), None);
-    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), None), None, "非图片文件必须拒绝");
+    assert_eq!(resolve_local_image_path(&secret.to_string_lossy(), Some(dir.path())), None, "非图片文件必须拒绝");
 
     #[cfg(unix)]
     {
@@ -1379,6 +1386,38 @@ fn cloudflare_tunnel_validation_and_host_guard() {
     assert_eq!(snap["hasToken"], true);
     assert_eq!(snap["localUrl"], "http://127.0.0.1:57362");
     assert!(!snap.to_string().contains(&raw_token), "状态快照绝不能回显原始 Tunnel Token");
+}
+
+#[test]
+fn opentunnel_requires_a_separate_confirmation_after_selecting_the_provider() {
+    use codex_plus_core::remote_control as remote;
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    remote::update_state(|state| {
+        state.tunnel.enabled = true;
+        state.tunnel.token = "existing-private-cloudflare-token".into();
+    }).unwrap();
+    let config = json!({ "mode": "opentunnel", "enabled": true });
+    for _ in 0..2 {
+        let snapshot = remote::dispatch("configureTunnel", &config).unwrap();
+        assert_eq!(snapshot["tunnel"]["mode"], "opentunnel");
+        assert_eq!(snapshot["tunnel"]["enabled"], false);
+        assert_eq!(snapshot["tunnel"]["hasToken"], true);
+        assert!(snapshot["tunnel"]["publicUrl"].is_null());
+        assert!(!snapshot.to_string().contains("existing-private-cloudflare-token"));
+    }
+    remote::update_state(|state| state.enabled = true).unwrap();
+    for args in [json!({}), json!({ "mode": "quick" })] {
+        let error = remote::dispatch("enableTunnel", &args).unwrap_err();
+        assert!(error.to_string().contains("重新确认"));
+    }
+    remote::update_state(|state| {
+        state.enabled = false;
+        state.tunnel.enabled = true;
+    }).unwrap();
+    let back = remote::dispatch("configureTunnel", &json!({ "mode": "quick" })).unwrap();
+    assert_eq!(back["tunnel"]["enabled"], false);
+    assert_eq!(back["tunnel"]["mode"], "quick");
 }
 
 /// 真实联网冒烟测试：下载 cloudflared、拉起 Quick Tunnel、经公网 HTTPS 验证配对与权限边界，最后清理退出。
@@ -1559,4 +1598,539 @@ fn service_tier_settings_parse_normalize_and_reflect() {
     assert!(page.contains("function createPowerSlider("));
     assert!(page.contains("PS_FRAGMENT_SHADER"));
     assert!(page.contains("changeSettings({ serviceTier })"));
+}
+
+/// 真实 HTTP 入口 + 假侧车 app-server 端到端回归（#3898）：
+/// - 未传 name 的空会话创建后立即落盘并出现在列表里；发首条消息后标题自动更新为首条消息摘要，
+///   `/api/threads`、`/api/threads/:id` 与 `/api/changes` 三处同步反映，第二条消息不再覆盖；
+/// - 未传 name 但随创建发首条消息时，标题直接为首条消息摘要，不卡在「远程会话」；
+/// - 客户端显式传 name（含字面量「远程会话」）或用户在发首条消息前手动改名，绝不被覆盖；
+/// - 已有的旧「远程会话」不批量改名，也不因后续发消息被覆盖；
+/// - 重命名、归档、取消归档后 `/api/threads` 与 `/api/changes` 及时更新。
+#[cfg(unix)]
+#[tokio::test]
+async fn remote_thread_auto_title_and_changes_sync_over_http() {
+    use codex_plus_core::remote_control::server::{Scope, ServerContext, serve};
+    use codex_plus_core::remote_control::service::{RemoteService, ServiceConfig};
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("MockCodex.app");
+    let cli_path = app_dir.join("Contents/Resources/codex-cli/bin/codex");
+    std::fs::create_dir_all(cli_path.parent().unwrap()).unwrap();
+    let cwd = temp.path().join("workspace");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let codex_home = temp.path().join("codex-home");
+    std::fs::create_dir_all(&codex_home).unwrap();
+
+    let node_bin = std::env::var("NODE_BIN").unwrap_or_else(|_| {
+        let local = dirs_or_home_node();
+        if local.is_file() { local.to_string_lossy().to_string() } else { "node".to_string() }
+    });
+    let legacy_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    let mock_js = r#"
+const readline = require("readline");
+const threads = new Map();
+const loaded = new Set();
+let seq = 0;
+const legacyId = process.env.MOCK_LEGACY_ID;
+threads.set(legacyId, {
+  id: legacyId,
+  cwd: process.env.MOCK_CWD,
+  name: "远程会话",
+  preview: "历史老会话",
+  model: "gpt-test",
+  archived: false,
+  materialized: true,
+  updatedAt: 1700000000,
+  turns: [{ id: "turn-legacy", status: "completed", items: [{ type: "userMessage", id: "u0", content: [{ type: "text", text: "历史老会话" }] }] }],
+});
+
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\n"); }
+function notify(method, params) { send({ jsonrpc: "2.0", method, params }); }
+function threadObj(t, includeTurns) {
+  return {
+    id: t.id, cwd: t.cwd, name: t.name, preview: t.preview, model: t.model,
+    updatedAt: t.updatedAt, ephemeral: false,
+    status: { type: loaded.has(t.id) ? "idle" : "notLoaded" },
+    turns: includeTurns ? t.turns : [],
+  };
+}
+
+const rl = readline.createInterface({ input: process.stdin });
+rl.on("line", line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  const { id, method, params = {} } = req;
+  if (id === undefined) return;
+  if (method === "initialize") return send({ jsonrpc: "2.0", id, result: { userAgent: "mock" } });
+  if (method === "thread/loaded/list") return send({ jsonrpc: "2.0", id, result: { data: [...loaded] } });
+  if (method === "thread/start") {
+    const tid = `00000000-0000-4000-8000-${String(++seq).padStart(12, "0")}`;
+    const t = { id: tid, cwd: params.cwd, name: null, preview: "", model: "gpt-test", archived: false, materialized: false, updatedAt: 1700000000 + seq, turns: [] };
+    threads.set(tid, t);
+    loaded.add(tid);
+    notify("thread/started", { thread: threadObj(t, false) });
+    return send({ jsonrpc: "2.0", id, result: { thread: threadObj(t, false) } });
+  }
+  if (method === "thread/name/set") {
+    const name = String(params.name ?? "").trim();
+    if (!name) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "thread name must not be empty" } });
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    t.name = name;
+    t.materialized = true;
+    t.updatedAt += 1;
+    notify("thread/name/updated", { threadId: t.id, threadName: name });
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "thread/unsubscribe") {
+    loaded.delete(params.threadId);
+    return send({ jsonrpc: "2.0", id, result: { status: "unsubscribed" } });
+  }
+  if (method === "thread/resume") {
+    const t = threads.get(params.threadId);
+    if (!t || (!t.materialized && !loaded.has(t.id))) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "thread not loaded" } });
+    loaded.add(t.id);
+    return send({ jsonrpc: "2.0", id, result: { thread: threadObj(t, false), model: t.model } });
+  }
+  if (method === "thread/read") {
+    const t = threads.get(params.threadId);
+    if (!t || (!t.materialized && !loaded.has(t.id))) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "thread not loaded" } });
+    return send({ jsonrpc: "2.0", id, result: { thread: threadObj(t, params.includeTurns !== false), readState: null } });
+  }
+  if (method === "thread/list") {
+    const wantArchived = params.archived === true;
+    const data = [...threads.values()]
+      .filter(t => t.materialized && t.archived === wantArchived)
+      .map(t => threadObj(t, false));
+    return send({ jsonrpc: "2.0", id, result: { data, nextCursor: null, readStates: {} } });
+  }
+  if (method === "turn/start") {
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    const text = (params.input || []).filter(p => p.type === "text").map(p => p.text).join("\n");
+    const turnId = `turn-${t.turns.length + 1}`;
+    const turn = { id: turnId, status: "completed", items: [{ type: "userMessage", id: `u-${turnId}`, content: params.input || [] }] };
+    t.turns.push(turn);
+    t.materialized = true;
+    if (!t.preview && text) t.preview = text;
+    t.updatedAt += 1;
+    notify("turn/started", { threadId: t.id, turn: { id: turnId, status: "inProgress", items: [] } });
+    notify("item/completed", { threadId: t.id, turnId, item: turn.items[0] });
+    notify("turn/completed", { threadId: t.id, turn });
+    return send({ jsonrpc: "2.0", id, result: { turn } });
+  }
+  if (method === "thread/archive") {
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    t.archived = true;
+    loaded.delete(t.id);
+    notify("thread/archived", { threadId: t.id });
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  if (method === "thread/unarchive") {
+    const t = threads.get(params.threadId);
+    if (!t) return send({ jsonrpc: "2.0", id, error: { code: -32600, message: "not found" } });
+    t.archived = false;
+    notify("thread/unarchive" && "thread/unarchived", { threadId: t.id });
+    return send({ jsonrpc: "2.0", id, result: {} });
+  }
+  send({ jsonrpc: "2.0", id, error: { code: -32601, message: `unsupported ${method}` } });
+});
+"#;
+    let mock_js_path = temp.path().join("mock-app-server.js");
+    std::fs::write(&mock_js_path, mock_js).unwrap();
+    let wrapper = format!(
+        "#!/bin/sh\nexport MOCK_LEGACY_ID=\"{legacy_id}\"\nexport MOCK_CWD=\"{}\"\nexec \"{}\" \"{}\"\n",
+        cwd.display(),
+        node_bin,
+        mock_js_path.display()
+    );
+    std::fs::write(&cli_path, wrapper).unwrap();
+    let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&cli_path, perms).unwrap();
+
+    let service = RemoteService::new(ServiceConfig {
+        codex_home,
+        app_dir: Some(app_dir),
+        debug_port: Some(0),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = "master-test-token-0123456789abcdef";
+    let ctx = Arc::new(ServerContext {
+        service: service.clone(),
+        token: token.to_string(),
+        port,
+        scope: Scope::Loopback,
+        tunnel: None,
+    });
+    let server_task = tokio::spawn(serve(listener, ctx));
+
+    async fn http_json(port: u16, token: &str, method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let body_bytes = body.map(|b| serde_json::to_vec(&b).unwrap()).unwrap_or_default();
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            body_bytes.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(&body_bytes).await.unwrap();
+        }
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (head, payload) = text.split_once("\r\n\r\n").unwrap();
+        let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        (status, serde_json::from_str(payload).unwrap())
+    }
+
+    // 0. 初始 /api/changes 游标
+    let (st, ch0) = http_json(port, token, "GET", "/api/changes", None).await;
+    assert_eq!(st, 200);
+    let cursor0 = ch0["data"]["cursor"].as_str().unwrap().to_string();
+
+    // 1. 空会话（不传 name，不传 text）→ 立刻出现在列表里
+    let (st, created_empty) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd }))).await;
+    assert_eq!(st, 200, "create empty failed: {created_empty}");
+    let empty_id = created_empty["data"]["threadId"].as_str().unwrap().to_string();
+
+    let (_, list1) = http_json(port, token, "GET", "/api/threads", None).await;
+    let empty_row = list1["data"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == empty_id).expect("空会话必须立刻出现在列表里");
+    assert_eq!(empty_row["title"], "远程会话");
+
+    // 记下发首条消息前的 /api/changes 游标
+    let (_, ch_before_msg) = http_json(port, token, "GET", "/api/changes", None).await;
+    let cursor_before_msg = ch_before_msg["data"]["cursor"].as_str().unwrap().to_string();
+
+    // 发送第一条消息 → 标题自动变成首条用户消息摘要，列表 / 视图 / changes 三处同步更新
+    let (st, sent1) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{empty_id}/messages"),
+        Some(json!({ "text": "帮我排查登录超时的问题\n附详细日志" })),
+    )
+    .await;
+    assert_eq!(st, 200, "send first msg failed: {sent1}");
+
+    let (_, list2) = http_json(port, token, "GET", "/api/threads", None).await;
+    let updated_row = list2["data"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == empty_id).unwrap();
+    assert_eq!(updated_row["title"], "帮我排查登录超时的问题 附详细日志", "列表标题应由首条消息更新");
+
+    let (_, view2) = http_json(port, token, "GET", &format!("/api/threads/{empty_id}"), None).await;
+    assert_eq!(view2["data"]["title"], "帮我排查登录超时的问题 附详细日志", "单会话视图标题应同步更新");
+
+    let (_, ch_after_msg) = http_json(port, token, "GET", &format!("/api/changes?since={cursor_before_msg}"), None).await;
+    assert_eq!(ch_after_msg["data"]["changed"], true, "/api/changes 应反映标题与会话变化");
+
+    // 发送第二条消息不应再次覆盖标题
+    let (st, sent2) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{empty_id}/messages"),
+        Some(json!({ "text": "第二条消息不要覆盖标题" })),
+    )
+    .await;
+    assert_eq!(st, 200, "send second msg failed: {sent2}");
+    let (_, view3) = http_json(port, token, "GET", &format!("/api/threads/{empty_id}"), None).await;
+    assert_eq!(view3["data"]["title"], "帮我排查登录超时的问题 附详细日志");
+
+    // 2. 新建会话不传 name 但直接带 text → 标题直接为首条消息摘要
+    let (st, created_with_text) = http_json(
+        port,
+        token,
+        "POST",
+        "/api/threads",
+        Some(json!({ "cwd": cwd, "text": "整理本周发布说明" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let with_text_id = created_with_text["data"]["threadId"].as_str().unwrap().to_string();
+    let (_, list3) = http_json(port, token, "GET", "/api/threads", None).await;
+    let row = list3["data"]["threads"].as_array().unwrap().iter().find(|t| t["id"] == with_text_id).unwrap();
+    assert_eq!(row["title"], "整理本周发布说明");
+    let (_, view_wt) = http_json(port, token, "GET", &format!("/api/threads/{with_text_id}"), None).await;
+    assert_eq!(view_wt["data"]["title"], "整理本周发布说明");
+
+    // 3. 客户端显式传 name（自定义名以及字面量「远程会话」）→ 发消息绝不覆盖
+    for explicit in ["我的固定标题", "远程会话"] {
+        let (st, created) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd, "name": explicit }))).await;
+        assert_eq!(st, 200);
+        let tid = created["data"]["threadId"].as_str().unwrap().to_string();
+        let (st, _) = http_json(port, token, "POST", &format!("/api/threads/{tid}/messages"), Some(json!({ "text": "新消息" }))).await;
+        assert_eq!(st, 200);
+        let (_, view) = http_json(port, token, "GET", &format!("/api/threads/{tid}"), None).await;
+        assert_eq!(view["data"]["title"], explicit, "显式传入的标题绝不能被覆盖");
+    }
+
+    // 4. 空会话在发第一条消息前被用户手动重命名 → 发消息绝不覆盖
+    let (st, created_manual) = http_json(port, token, "POST", "/api/threads", Some(json!({ "cwd": cwd }))).await;
+    assert_eq!(st, 200);
+    let manual_id = created_manual["data"]["threadId"].as_str().unwrap().to_string();
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{manual_id}/actions"),
+        Some(json!({ "action": "rename", "name": "用户手动起的名字" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{manual_id}/messages"),
+        Some(json!({ "text": "第一条消息" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, view_manual) = http_json(port, token, "GET", &format!("/api/threads/{manual_id}"), None).await;
+    assert_eq!(view_manual["data"]["title"], "用户手动起的名字", "手动改过的名字绝不能被覆盖");
+
+    // 5. 已有的旧「远程会话」不批量改名，也不因后续发消息被覆盖
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{legacy_id}/messages"),
+        Some(json!({ "text": "继续聊旧会话" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, view_legacy) = http_json(port, token, "GET", &format!("/api/threads/{legacy_id}"), None).await;
+    assert_eq!(view_legacy["data"]["title"], "远程会话", "已有旧会话不能被批量或被动改名");
+
+    // 6. 重命名、归档、取消归档及时反映到 /api/threads 与 /api/changes
+    // 等待侧车后台会话空闲放锁或直接操作非活跃会话
+    let (_, ch_before_ops) = http_json(port, token, "GET", "/api/changes", None).await;
+    let cur_ops = ch_before_ops["data"]["cursor"].as_str().unwrap().to_string();
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{with_text_id}/actions"),
+        Some(json!({ "action": "rename", "name": "最终发布说明" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, ch_after_rename) = http_json(port, token, "GET", &format!("/api/changes?since={cur_ops}"), None).await;
+    assert_eq!(ch_after_rename["data"]["changed"], true);
+    let cur_arch = ch_after_rename["data"]["cursor"].as_str().unwrap().to_string();
+
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{with_text_id}/actions"),
+        Some(json!({ "action": "archive" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, ch_after_arch) = http_json(port, token, "GET", &format!("/api/changes?since={cur_arch}"), None).await;
+    assert_eq!(ch_after_arch["data"]["changed"], true);
+    let (_, list_arch) = http_json(port, token, "GET", "/api/threads?archived=true", None).await;
+    assert!(list_arch["data"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == with_text_id && t["title"] == "最终发布说明"));
+
+    let cur_unarch = ch_after_arch["data"]["cursor"].as_str().unwrap().to_string();
+    let (st, _) = http_json(
+        port,
+        token,
+        "POST",
+        &format!("/api/threads/{with_text_id}/actions"),
+        Some(json!({ "action": "unarchive" })),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let (_, ch_after_unarch) = http_json(port, token, "GET", &format!("/api/changes?since={cur_unarch}"), None).await;
+    assert_eq!(ch_after_unarch["data"]["changed"], true);
+    let (_, list_active) = http_json(port, token, "GET", "/api/threads", None).await;
+    assert!(list_active["data"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == with_text_id));
+    let _ = cursor0;
+
+    service.shutdown().await;
+    server_task.abort();
+}
+
+/// 桌面端用户附加的非工作区本地图片（如桌面/下载截图）在登记进会话白名单后可经
+/// `GET /api/threads/:id/image` 正常读取；同时助手 Markdown 越界图片、`fromText: true`
+/// 文本伪造路径、未登记同目录图片以及敏感目录（如 `.ssh`）仍被严格拒绝（#3898）。
+#[test]
+fn thread_user_attachment_image_outside_cwd_and_security_boundaries() {
+    use codex_plus_core::remote_control::server::MAX_UPLOAD_BYTES;
+    use codex_plus_core::remote_control::uploads::{
+        MAX_IMAGE_BYTES, collect_view_image_paths, resolve_local_image_path,
+        resolve_user_attachment_image_path, save,
+    };
+
+    assert_eq!(MAX_IMAGE_BYTES, MAX_UPLOAD_BYTES as u64, "图片读取上限应与上传上限一致（30 MiB）");
+
+    let project_dir = tempfile::tempdir().unwrap();
+    let desktop_dir = tempfile::tempdir().unwrap();
+    let ssh_dir = desktop_dir.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+
+    let cwd_img = project_dir.path().join("in-cwd.png");
+    let desktop_img = desktop_dir.path().join("big-screenshot.png");
+    let text_forged_img = desktop_dir.path().join("forged.png");
+    let md_outside_img = desktop_dir.path().join("md-outside.jpg");
+    let ssh_img = ssh_dir.join("leak.png");
+    let non_image = desktop_dir.path().join("notes.txt");
+    for file in [&cwd_img, &desktop_img, &text_forged_img, &md_outside_img, &ssh_img] {
+        std::fs::write(file, b"\x89PNG\r\n\x1a\n").unwrap();
+    }
+    std::fs::write(&non_image, b"plain text").unwrap();
+
+    // Markdown 图片仍严格限制在 cwd 内；用户结构化附件允许项目外非敏感图片，但拒绝敏感目录与非图片。
+    assert_eq!(resolve_local_image_path(&desktop_img.to_string_lossy(), Some(project_dir.path())), None);
+    assert_eq!(
+        resolve_user_attachment_image_path(&desktop_img.to_string_lossy(), Some(project_dir.path())),
+        Some(desktop_img.canonicalize().unwrap())
+    );
+    assert_eq!(resolve_user_attachment_image_path(&ssh_img.to_string_lossy(), Some(project_dir.path())), None);
+    assert_eq!(resolve_user_attachment_image_path(&non_image.to_string_lossy(), Some(project_dir.path())), None);
+
+    let view = json!({
+        "cwd": project_dir.path().to_string_lossy(),
+        "turns": [{
+            "items": [
+                {
+                    "type": "userMessage",
+                    "attachments": [
+                        { "kind": "image", "path": desktop_img.to_string_lossy() },
+                        { "kind": "image", "path": text_forged_img.to_string_lossy(), "fromText": true },
+                        { "kind": "image", "path": ssh_img.to_string_lossy() }
+                    ]
+                },
+                {
+                    "type": "agentMessage",
+                    "text": format!("![ok]({})\n![outside]({})", cwd_img.display(), md_outside_img.display())
+                }
+            ]
+        }]
+    });
+    let (_, paths) = collect_view_image_paths(&view, None);
+    assert_eq!(
+        paths,
+        vec![desktop_img.canonicalize().unwrap(), cwd_img.canonicalize().unwrap()],
+        "仅放行结构化用户图片附件与 cwd 内 Markdown 图片"
+    );
+
+    // 上传无扩展名图片时按归一化后的 MIME 自动补齐扩展名。
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    let saved_webp = save("photo", "IMAGE/WEBP; charset=binary", b"RIFF1234WEBP").unwrap();
+    assert_eq!(saved_webp["kind"], "image");
+    assert!(saved_webp["name"].as_str().unwrap().ends_with(".webp"));
+    let saved_avif = save("shot", "image/avif", b"avifbytes").unwrap();
+    assert_eq!(saved_avif["kind"], "image");
+    assert!(saved_avif["name"].as_str().unwrap().ends_with(".avif"));
+}
+
+/// 离线视图与历史分页在 Rust 侧统一裁剪超大 diff、工具字段与内联图片，避免侧车/旧路径长会话打开失败（#3898）。
+#[test]
+fn offline_view_trims_large_diffs_tool_fields_and_inline_images() {
+    use codex_plus_core::remote_control::follower::build_offline_view;
+
+    let huge_diff = "d".repeat(120_000);
+    let huge_tool = "t".repeat(120_000);
+    let huge_img = format!("data:image/jpeg;base64,{}", "B".repeat(30_000));
+    let thread = json!({
+        "id": "11111111-1111-4111-8111-111111111111",
+        "cwd": "/tmp/demo",
+        "name": "长会话测试",
+        "turns": [{
+            "id": "turn-1",
+            "status": "completed",
+            "items": [
+                { "type": "fileChange", "changes": [{ "path": "big.patch", "diff": huge_diff }] },
+                { "type": "mcpToolCall", "arguments": huge_tool, "result": { "data": huge_tool } },
+                { "type": "userMessage", "content": [{ "type": "image", "url": huge_img }] }
+            ]
+        }]
+    });
+    let view = build_offline_view(&thread);
+    let items = view["turns"][0]["items"].as_array().unwrap();
+    assert!(items[0]["changes"][0]["diff"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(items[1]["arguments"].as_str().unwrap().ends_with("...[truncated]"));
+    assert!(items[1]["result"].as_str().unwrap().ends_with("...[truncated]"));
+    assert_eq!(items[2]["attachments"][0]["url"], "[inline image omitted]");
+}
+
+/// 在桌面端修改设备权限角色后，正在等待的 `GET /api/changes` 长轮询应立即唤醒，
+/// 客户端随即调用 `GET /api/me` 可拿到最新角色（#3898）。
+#[test]
+fn device_role_change_wakes_changes_long_poll() {
+    use codex_plus_core::remote_control as remote;
+    use codex_plus_core::remote_control::devices::{self, Role};
+    use std::time::{Duration, Instant};
+
+    let _guard = crate::common::global_state_lock();
+    let _temp = TempState::new();
+    remote::start(0, "master-token-role-wake").unwrap();
+    let port = remote::running_port().unwrap();
+
+    let pairing = devices::start_pairing(Role::Message);
+    let (device, device_token) = devices::redeem(&pairing.code, "Phone").unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn get_json(port: u16, token: &str, path: &str) -> (u16, Value) {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let req = format!(
+                "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = Vec::new();
+            stream.read_to_end(&mut raw).await.unwrap();
+            let text = String::from_utf8_lossy(&raw);
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+            (status, serde_json::from_str(body).unwrap())
+        }
+
+        let (st, initial) = get_json(port, &device_token, "/api/changes").await;
+        assert_eq!(st, 200);
+        let cursor = initial["data"]["cursor"].as_str().unwrap().to_string();
+
+        let started = Instant::now();
+        let poll_task = tokio::spawn({
+            let token = device_token.clone();
+            let path = format!("/api/changes?since={cursor}");
+            async move { get_json(port, &token, &path).await }
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        remote::set_device_role(&device.id, "full").unwrap();
+
+        let (st, woke) = tokio::time::timeout(Duration::from_secs(3), poll_task)
+            .await
+            .expect("set_device_role 应立即唤醒 /api/changes 长轮询")
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(woke["data"]["changed"], true);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let (st, me) = get_json(port, &device_token, "/api/me").await;
+        assert_eq!(st, 200);
+        assert_eq!(me["data"]["role"], "full");
+    });
+
+    remote::stop();
+}
+
+#[cfg(unix)]
+fn dirs_or_home_node() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join(".local/node/bin/node")
 }

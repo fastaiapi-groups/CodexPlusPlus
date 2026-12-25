@@ -5,6 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { appConfirm } from "./app-dialog";
 import { AlertTriangle, AppWindow, Check, CheckCircle2, ChevronRight, FolderOpen, Globe, Loader2, Play, Plus, RefreshCw, X } from "lucide-react";
 import { ComputerUsePreview } from "./ComputerUsePreview";
+import { SkydivePanel } from "./SkydivePanel";
 import { AppSelect } from "./AppSelect";
 import { Menu, MenuItem } from "./ManagementPages";
 import { TopbarActions } from "./TopbarActions";
@@ -67,7 +68,7 @@ type CuCheck = {
   failureDetail?: string;
 };
 type CuResult = { status: string; message: string };
-type CuTab = "overview" | "preview" | "diagnose";
+type CuTab = "overview" | "preview" | "skydive" | "diagnose";
 type CuApprovalMode = "auto" | "claude";
 /** 操作方式：cua_repl 的 js（默认，和 Codex 当前主要路径一致），或离散工具（直通原生 CU）。 */
 type CuMode = "tools" | "js";
@@ -546,6 +547,7 @@ function ComputerUseMacPage() {
   const cuTabs: Array<{ id: CuTab; label: string }> = [
     { id: "overview", label: t("总览") },
     { id: "preview", label: t("窗口预览") },
+    { id: "skydive", label: "Skydive" },
     { id: "diagnose", label: t("诊断") },
   ];
   const approvalMode: CuApprovalMode = approval?.mode ?? "auto";
@@ -848,7 +850,7 @@ function ComputerUseMacPage() {
       {readError || actionError ? (
         <div role="alert"><CxBanner icon={<AlertTriangle />} title={readError ? tf("读取状态失败：{0}", [readError]) : tf("操作失败：{0}", [actionError])} tone="warn" /></div>
       ) : null}
-      {status && !found ? (
+      {activeTab !== "skydive" && status && !found ? (
         // 运行时缺失会让所有分页都不可用，放在分页之外，在哪一页都看得到。
         <div role="status"><CxBanner
           icon={<AlertTriangle />}
@@ -895,6 +897,12 @@ function ComputerUseMacPage() {
         ) : status?.claudeDesktopRunning ? (
           <CxBanner icon={<AlertTriangle />} title={t("Claude Desktop 正在运行：它退出时会重写自己的配置，接入前建议先完全退出 Claude Desktop，改完再打开。")} tone="warn" />
         ) : null}
+
+        <CxBanner
+          title={t("Codex 纯 API 登录提示 computer use is unavailable？")}
+          detail={t("Codex 内置桌面操控需要登录 ChatGPT 账号，或在「连接与供应商 → Codex 登录身份」保持「纯 API」并开启「解锁更多入口」（重启 Codex 后在「功能实验室 → 内置插件套件」解锁 Computer Use）。本页的 codex-plus-cu 用于将本机 Computer Use 运行时通过 MCP 接入 Claude Code、Antigravity 等其他客户端。")}
+          tone="info"
+        />
 
         {/* 同「本地服务」的 Agent 列表：「已接入」「未接入」两节，每个客户端一行，开关接入 / 移除；接入后重启客户端加载工具。 */}
         {connectedClients.length ? (
@@ -1001,6 +1009,8 @@ function ComputerUseMacPage() {
           </CxCard> : null}
         </CxSection>
       </>}
+
+      {activeTab === "skydive" && <SkydivePanel />}
 
       {activeTab === "preview" && <>
         <ComputerUsePreview />

@@ -76,7 +76,7 @@ pub fn set_profile(profile: Profile) {
     *PROFILE.lock().unwrap_or_else(|error| error.into_inner()) = Some(profile);
 }
 
-fn profile() -> Profile {
+pub(crate) fn profile() -> Profile {
     PROFILE
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -142,7 +142,7 @@ fn personalize(path: &str, body: &'static str) -> String {
 }
 
 /// 假登录的套餐。入口的可见性按套餐判断，pro 能看到全部。
-const PLAN: &str = "pro";
+pub(crate) const PLAN: &str = "pro";
 
 /// 证书在状态目录里的文件名。
 const CERT_FILE: &str = "chatgpt-compat-cert.json";
@@ -221,13 +221,19 @@ fn reply_for_with_store(
     }
     // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
-        let settings_user = recordings()
-            .get(&format!("GET {SETTINGS_USER_PATH}"))
-            .map(|recording| recording.body)
-            .unwrap_or("{}");
+        if !method.eq_ignore_ascii_case("PATCH") && !method.eq_ignore_ascii_case("POST") {
+            return (
+                ReplySource::Synthetic,
+                Reply {
+                    status: 405,
+                    content_type: JSON,
+                    body: r#"{"error":"method_not_allowed"}"#.to_string(),
+                },
+            );
+        }
         let (status, body) = account_settings::account_user_setting_reply(
             path,
-            settings_user,
+            settings_user_baseline_body(),
             &store(),
         );
         return (
@@ -269,6 +275,8 @@ fn reply_for_with_store(
         if canonical_path == SETTINGS_USER_PATH {
             // 录制里的账号级设置（强调色、可用推理级别 / 持续模式等）换成本机记的值。
             body = account_settings::with_saved_settings(&body, &store());
+        } else if canonical_path == STATSIG_BOOTSTRAP_PATH {
+            body = statsig_bootstrap_body(recording.body);
         }
         return (
             ReplySource::Recorded,
@@ -319,6 +327,10 @@ fn synthetic_reply(method: &str, path: &str) -> Reply {
         r#"{"one_time":{"tiers":[]},"auto_reload":{"tiers":[]}}"#.to_string()
     } else if path.ends_with("/payments/payment_methods") {
         r#"{"payment_methods":[]}"#.to_string()
+    } else if path.ends_with("/wham/settings/user") {
+        // Codex 启动及设置页拉取自定义指令偏好（`GET /backend-api/wham/settings/user`）。
+        r#"{"custom_instructions":null,"communication_guide":"","communication_guide_enabled":false}"#
+            .to_string()
     } else if path.contains("/accounts/") && path.ends_with("/settings") {
         // 新版 Codex 桌面端启动时会调 `GET /backend-api/accounts/<id>/settings` 并用 Zod 校验
         // `beta_settings`（必填 bool map）；缺该字段会报「无法加载工作空间设置」并跳回登录页（#3546）。
@@ -444,6 +456,63 @@ const JSON: &str = "application/json";
 
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
+/// Statsig 启动引导录制路径。
+const STATSIG_BOOTSTRAP_PATH: &str = "/backend-api/wham/statsig/bootstrap";
+/// 虚拟账号下必须保持关闭的云端 Work / 本地执行器开关（#3904）：
+/// - `1625797156`：个人付费套餐的云端 Work 开关（关闭后回退本地 Work 路径，走自定义供应商）；
+/// - `1315865107`：`desktop.local-executor` / `work.cloud-orchestration`（关闭后不再注册 `/flora/cca/executor`）。
+const VIRTUAL_ACCOUNT_FORCE_OFF_GATES: &[&str] = &["1625797156", "1315865107"];
+
+/// 规范化虚拟账号的 Statsig bootstrap 响应（缓存一次，避免每次请求重复解析 1.3MB JSON）：
+/// 1. 在 `user.custom` 补齐 `desktop_app_beta_enabled: false`，桌面端发现缺这个字段会立刻
+///    向远端重新拉开关，把本地录制覆盖掉；
+/// 2. 确保 `1625797156` / `1315865107` 保持 `false`（即使未来重新录制 Pro 账号快照也安全）。
+fn statsig_bootstrap_body(raw: &'static str) -> String {
+    static NORMALIZED: OnceLock<String> = OnceLock::new();
+    NORMALIZED
+        .get_or_init(|| normalize_statsig_bootstrap_body(raw))
+        .clone()
+}
+
+fn normalize_statsig_bootstrap_body(raw: &str) -> String {
+    let Ok(mut outer) = serde_json::from_str::<Value>(raw) else {
+        return raw.to_string();
+    };
+    let Some(payload_str) = outer.get("statsigPayload").and_then(Value::as_str) else {
+        return raw.to_string();
+    };
+    let Ok(mut inner) = serde_json::from_str::<Value>(payload_str) else {
+        return raw.to_string();
+    };
+    if let Some(user) = inner.get_mut("user").and_then(Value::as_object_mut) {
+        let custom = user.entry("custom").or_insert_with(|| json!({}));
+        if let Some(custom_obj) = custom.as_object_mut() {
+            custom_obj
+                .entry("desktop_app_beta_enabled")
+                .or_insert_with(|| json!(false));
+        }
+    }
+    if let Some(gates) = inner.get_mut("feature_gates").and_then(Value::as_object_mut) {
+        for gate_id in VIRTUAL_ACCOUNT_FORCE_OFF_GATES {
+            if let Some(gate) = gates.get_mut(*gate_id).and_then(Value::as_object_mut) {
+                gate.insert("value".to_string(), json!(false));
+            }
+        }
+    }
+    let Ok(next_payload) = serde_json::to_string(&inner) else {
+        return raw.to_string();
+    };
+    outer["statsigPayload"] = Value::String(next_payload);
+    serde_json::to_string(&outer).unwrap_or_else(|_| raw.to_string())
+}
+
+/// 录制的 `GET /backend-api/settings/user` 基线响应正文，供兼容后端与本地桥接共读同一份基线。
+pub fn settings_user_baseline_body() -> &'static str {
+    recordings()
+        .get(&format!("GET {SETTINGS_USER_PATH}"))
+        .map(|recording| recording.body)
+        .unwrap_or("{}")
+}
 
 /// 本地假登录 JWT 需要携带的 OAuth scope：与 `gateway::accounts::CHATGPT_SCOPES` 一致，
 /// 桌面端会校验 `api.connectors.read` / `api.connectors.invoke` 判定登录态（#2908 / #3515）。
@@ -472,6 +541,11 @@ fn token_reply() -> Reply {
         }))
         .unwrap_or_else(|_| "{}".to_string()),
     }
+}
+
+/// 内存登录用的 token。
+pub(crate) fn access_token() -> String {
+    signed_token(PLAN)
 }
 
 /// 无签名的 JWT：桌面只读 claims，签名段填固定占位。
@@ -538,8 +612,11 @@ pub fn is_local_login_tokens(tokens: &Value) -> bool {
 pub fn fake_auth_json(existing: Option<&str>) -> String {
     let mut value = existing
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .filter(Value::is_object)
         .unwrap_or_else(|| json!({}));
-    let object = value.as_object_mut().unwrap();
+    let Some(object) = value.as_object_mut() else {
+        return "{}\n".to_string();
+    };
     let token = signed_token(PLAN);
     object.insert(
         "tokens".to_string(),
@@ -790,7 +867,18 @@ async fn handle_connection(
     // 原生语音听写（`POST /backend-api/transcribe`）：复用 Codex++ 语音转写后端
     // （同时支持云端 OpenAI 兼容 ASR 与本地 SenseVoice 多格式解码）。音频与文本不落日志。
     if method.eq_ignore_ascii_case("POST") && path_only.ends_with("/transcribe") {
-        let (status, reply_body) = if req.body_too_large {
+        let (status, reply_body) = if !is_allowed_local_request(&request) {
+            (
+                403,
+                json!({
+                    "detail": {
+                        "code": "forbidden",
+                        "message": "拒绝非本机回环或跨源语音听写请求",
+                    }
+                })
+                .to_string(),
+            )
+        } else if req.body_too_large {
             (
                 413,
                 json!({
@@ -815,6 +903,15 @@ async fn handle_connection(
                 "status": status,
             }),
         );
+        return Ok(());
+    }
+    // 账号级设置写入（PATCH/POST）同样校验回环 Host 与 Origin，防止跨站 CSRF / DNS 重绑定。
+    if path_only.ends_with("/settings/account_user_setting")
+        && (method.eq_ignore_ascii_case("PATCH") || method.eq_ignore_ascii_case("POST"))
+        && !is_allowed_local_request(&request)
+    {
+        write_json(&mut stream, 403, r#"{"error":"forbidden"}"#).await?;
+        stream.shutdown().await?;
         return Ok(());
     }
     // 插件目录和插件包用 Codex++ 的缓存现答（见 [`plugins`]），其余走录制 / 合成应答。
@@ -853,6 +950,75 @@ fn request_header<'a>(headers: &'a str, name: &str) -> Option<&'a str> {
         let (key, value) = line.split_once(':')?;
         key.trim().eq_ignore_ascii_case(name).then_some(value.trim())
     })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((addr, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !addr.eq_ignore_ascii_case("::1") {
+            return false;
+        }
+        return after.is_empty()
+            || after
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (name, port_ok) = match trimmed.split_once(':') {
+        Some((name, port)) => (
+            name,
+            !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        ),
+        None => (trimmed, true),
+    };
+    port_ok && (name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.eq_ignore_ascii_case("app://-") {
+        return true;
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+}
+
+/// 敏感写接口 / 语音转写接口的本机来源校验：
+/// - 要求存在唯一且指向回环地址的 `Host` 头（防御 DNS 重绑定）；
+/// - 若携带 `Origin` 头，必须唯一且为 Electron `app://-` 或本机回环源（防御跨站 CSRF）。
+pub(super) fn is_allowed_local_request(headers: &str) -> bool {
+    for name in ["host", "origin"] {
+        if headers
+            .lines()
+            .skip(1)
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+            .count()
+            > 1
+        {
+            return false;
+        }
+    }
+    let Some(host) = request_header(headers, "host") else {
+        return false;
+    };
+    if !is_loopback_host(host) {
+        return false;
+    }
+    if let Some(origin) = request_header(headers, "origin") {
+        if !is_allowed_origin(origin) {
+            return false;
+        }
+    }
+    true
 }
 
 async fn transcribe_reply(headers: &str, body: &[u8]) -> (u16, String) {
@@ -991,8 +1157,19 @@ where
     }
 }
 
+/// 单个 HTTP 请求读取超时，避免慢速/挂起连接长期占用任务。
+const REQUEST_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// 读请求头（以空行分隔），再按 `transfer-encoding: chunked` 或 `content-length` 读正文。
 async fn read_request(
+    stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+) -> anyhow::Result<Option<IncomingRequest>> {
+    tokio::time::timeout(REQUEST_READ_TIMEOUT, read_request_inner(stream))
+        .await
+        .map_err(|_| anyhow::anyhow!("读取兼容服务请求超时（{}s）", REQUEST_READ_TIMEOUT.as_secs()))?
+}
+
+async fn read_request_inner(
     stream: &mut tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
 ) -> anyhow::Result<Option<IncomingRequest>> {
     use tokio::io::AsyncReadExt;
@@ -1337,6 +1514,16 @@ mod tests {
         let (_, wham_check) = reply_for("GET", "/backend-api/wham/accounts/check");
         let wham_check: Value = serde_json::from_str(&wham_check.body).unwrap();
         assert_eq!(wham_check["accounts"][0]["plan_type"], "pro");
+        // Dot 要真实账号，虚拟账号用不了。Codex 只看 `tbo_available` 决定给不给入口（#3904）；
+        // `plan_eligible` 不能写 false，那样会改成显示「套餐不支持」的页面，不给才是整个收起。
+        for tbo in [
+            &check["accounts"]["acc-local"]["account"]["tbo_config"],
+            &check["accounts"]["default"]["account"]["tbo_config"],
+            &wham_check["accounts"][0]["tbo_config"],
+        ] {
+            assert_eq!(tbo["tbo_available"], false);
+            assert!(tbo.get("plan_eligible").is_none());
+        }
 
         let (_, usage) = reply_for("GET", "/backend-api/wham/usage");
         let usage: Value = serde_json::from_str(&usage.body).unwrap();
@@ -1608,5 +1795,145 @@ mod tests {
             }),
             "GET /backend-api/settings/user 必须回放已保存的推理级别可见性"
         );
+    }
+
+    #[test]
+    fn reply_for_account_user_setting_persists_sidebar_customization_to_settings_user() {
+        let state_dir = tempfile::tempdir().unwrap();
+        let store = || {
+            account_settings::AccountSettingsStore::at(state_dir.path().join("settings.json"))
+        };
+
+        let expected = json!({
+            "pinOverrides": {
+                "builtin:health": false,
+                "builtin:images": true,
+                "builtin:maps": false,
+                "builtin:projects": false
+            },
+            "order": [
+                "builtin:pull-requests",
+                "builtin:images",
+                "builtin:projects"
+            ]
+        });
+        let encoded_url = reqwest::Url::parse_with_params(
+            "https://localhost/backend-api/settings/account_user_setting",
+            &[
+                ("feature", "sidebar_customization".to_string()),
+                ("value", expected.to_string()),
+            ],
+        )
+        .unwrap();
+        let patch_path = format!(
+            "{}?{}",
+            encoded_url.path(),
+            encoded_url.query().unwrap_or_default()
+        );
+        let (patch_source, patch_reply) = reply_for_with_store("PATCH", &patch_path, &store);
+        assert_eq!(patch_source, ReplySource::Synthetic);
+        assert_eq!(patch_reply.status, 200);
+        let patch_body: Value = serde_json::from_str(&patch_reply.body).unwrap();
+        assert_eq!(
+            patch_body["sidebar_customization"], expected,
+            "PATCH 应答必须回写更新后的 sidebar_customization"
+        );
+
+        let (get_source, get_reply) =
+            reply_for_with_store("GET", "/backend-api/settings/user", store);
+        assert_eq!(get_source, ReplySource::Recorded);
+        assert_eq!(get_reply.status, 200);
+        let get_body: Value = serde_json::from_str(&get_reply.body).unwrap();
+        assert_eq!(
+            get_body["settings"]["sidebar_customization"], expected,
+            "GET /backend-api/settings/user 必须回放已保存的 sidebar_customization，避免原生自定义侧边栏勾选回弹（#3904）"
+        );
+    }
+
+    #[test]
+    fn statsig_bootstrap_keeps_virtual_account_work_local_and_sets_beta_flag() {
+        let (source, reply) = reply_for("POST", "/backend-api/wham/statsig/bootstrap");
+        assert_eq!(source, ReplySource::Recorded);
+        assert_eq!(reply.status, 200);
+        let outer: Value = serde_json::from_str(&reply.body).unwrap();
+        let inner_str = outer["statsigPayload"]
+            .as_str()
+            .expect("statsigPayload 应为 JSON 字符串");
+        let inner: Value = serde_json::from_str(inner_str).unwrap();
+
+        assert_eq!(
+            inner["user"]["custom"]["desktop_app_beta_enabled"],
+            json!(false),
+            "bootstrap 的 user.custom 必须包含 desktop_app_beta_enabled=false，避免启动即触发 updateUserAsync 被远端覆盖（#3904）"
+        );
+        assert_eq!(
+            inner["user"]["custom"]["plan_type"],
+            json!("pro"),
+            "保留 Pro 身份与已解锁入口"
+        );
+        assert_eq!(
+            inner["feature_gates"]["1625797156"]["value"],
+            json!(false),
+            "虚拟账号 bootstrap 中云端 Work 闸门 1625797156 必须为 false"
+        );
+        assert_eq!(
+            inner["feature_gates"]["1315865107"]["value"],
+            json!(false),
+            "虚拟账号 bootstrap 中本地执行器闸门 1315865107 必须为 false"
+        );
+
+        // 即使未来重新录制到两个开关为 true 且缺少 desktop_app_beta_enabled 的快照，也会被强制规范化。
+        let synthetic = json!({
+            "statsigPayload": json!({
+                "user": { "userID": "user-local", "custom": { "plan_type": "pro" } },
+                "feature_gates": {
+                    "1625797156": { "name": "1625797156", "value": true },
+                    "1315865107": { "name": "1315865107", "value": true },
+                    "999999": { "name": "999999", "value": true }
+                }
+            }).to_string()
+        })
+        .to_string();
+        let normalized: Value = serde_json::from_str(&normalize_statsig_bootstrap_body(&synthetic)).unwrap();
+        let normalized_inner: Value =
+            serde_json::from_str(normalized["statsigPayload"].as_str().unwrap()).unwrap();
+        assert_eq!(normalized_inner["user"]["custom"]["desktop_app_beta_enabled"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["1625797156"]["value"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["1315865107"]["value"], json!(false));
+        assert_eq!(normalized_inner["feature_gates"]["999999"]["value"], json!(true));
+    }
+
+    #[test]
+    fn fake_auth_json_handles_non_object_existing_content_without_panicking() {
+        for raw in ["null", "[]", "123", "\"str\""] {
+            let parsed: Value = serde_json::from_str(&fake_auth_json(Some(raw))).unwrap();
+            assert_eq!(parsed["auth_mode"], "chatgpt");
+            assert_eq!(parsed["tokens"]["account_id"], ACCOUNT_ID);
+        }
+    }
+
+    #[test]
+    fn account_user_setting_rejects_get_and_local_request_guard_enforces_host_and_origin() {
+        let (_, get_reply) = reply_for(
+            "GET",
+            "/backend-api/settings/account_user_setting?feature=chat_theme&value=black",
+        );
+        assert_eq!(get_reply.status, 405);
+
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: localhost:8000\r\n\r\n"
+        ));
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: 127.0.0.1:8000\r\nOrigin: app://-\r\n\r\n"
+        ));
+        assert!(is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: [::1]:8000\r\nOrigin: https://localhost:8000\r\n\r\n"
+        ));
+        assert!(!is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: evil.example\r\n\r\n"
+        ));
+        assert!(!is_allowed_local_request(
+            "POST /backend-api/transcribe HTTP/1.1\r\nHost: localhost:8000\r\nOrigin: https://evil.example\r\n\r\n"
+        ));
     }
 }

@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::subscriptions::editor_kit::percent_decode;
 use crate::official_login::{GATEWAY_OWNED_MARKER, OFFICIAL_OAUTH_CLIENT_ID};
 use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
 
@@ -129,7 +130,7 @@ fn callback_query(request_line: &str, callback_path: &str) -> Option<BTreeMap<St
     let mut params = BTreeMap::new();
     for pair in query.split('&').filter(|pair| !pair.is_empty()) {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        params.entry(decode(key)).or_insert_with(|| decode(value));
+        params.entry(percent_decode(key)).or_insert_with(|| percent_decode(value));
     }
     Some(params)
 }
@@ -149,28 +150,6 @@ fn callback_result(params: BTreeMap<String, String>) -> Result<BTreeMap<String, 
     Ok(params)
 }
 
-fn decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'+' => out.push(b' '),
-            b'%' if index + 2 < bytes.len() => {
-                if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                    out.push(byte);
-                    index += 2;
-                } else {
-                    out.push(b'%');
-                }
-            }
-            byte => out.push(byte),
-        }
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
 pub(crate) fn jwt_claims(token: &str) -> Value {
     token
         .split('.')
@@ -179,46 +158,58 @@ pub(crate) fn jwt_claims(token: &str) -> Value {
             base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .decode(payload.as_bytes())
                 .ok()
+                .or_else(|| {
+                    base64::engine::general_purpose::URL_SAFE
+                        .decode(payload.as_bytes())
+                        .ok()
+                })
         })
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or(Value::Null)
 }
 
+fn non_empty_string_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+}
+
 /// 换 token 的响应 → 账号。
 pub fn account_from_tokens(tokens: &Value) -> anyhow::Result<ChatGptAccount> {
-    let field = |key: &str| {
-        tokens
-            .get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string()
-    };
+    let field = |key: &str| non_empty_string_field(tokens, key).unwrap_or_default();
     let access_token = field("access_token");
     let refresh_token = field("refresh_token");
     let id_token = field("id_token");
     if access_token.is_empty() || refresh_token.is_empty() {
+        if non_empty_string_field(tokens, "OPENAI_API_KEY").is_some() {
+            bail!("这是 API Key 格式的 auth.json，不是 ChatGPT 订阅凭据；请在「添加供应商 → 自定义配置」中填写 API Key");
+        }
         bail!("登录响应里缺少 token");
     }
-    let claims = jwt_claims(&id_token);
-    let auth = claims
-        .get("https://api.openai.com/auth")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let account_id = auth
-        .get("chatgpt_account_id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let plan = auth
-        .get("chatgpt_plan_type")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    let email = claims
-        .get("email")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
+    let id_claims = jwt_claims(&id_token);
+    let access_claims = jwt_claims(&access_token);
+    let auth_claim = |key: &str| {
+        [&id_claims, &access_claims]
+            .into_iter()
+            .find_map(|claims| {
+                claims
+                    .get("https://api.openai.com/auth")
+                    .and_then(|auth| non_empty_string_field(auth, key))
+            })
+    };
+    let account_id = auth_claim("chatgpt_account_id")
+        .or_else(|| non_empty_string_field(tokens, "account_id"))
+        .unwrap_or_default();
+    let plan = auth_claim("chatgpt_plan_type")
+        .or_else(|| non_empty_string_field(tokens, "plan"))
+        .unwrap_or_default();
+    let email = non_empty_string_field(&id_claims, "email")
+        .or_else(|| non_empty_string_field(&access_claims, "email"))
+        .or_else(|| non_empty_string_field(tokens, "email"))
+        .unwrap_or_default();
     let auth_contents = serde_json::to_string_pretty(&json!({
         "auth_mode": "chatgpt",
         GATEWAY_OWNED_MARKER: true,
@@ -240,7 +231,7 @@ pub fn account_from_tokens(tokens: &Value) -> anyhow::Result<ChatGptAccount> {
 }
 
 /// 从粘贴的 `auth.json`（或直接包含 `access_token`/`refresh_token`/`id_token` 的 JSON）解析
-/// ChatGPT 订阅账号（#2757、#1478）。拒绝虚拟本地账号假 token。
+/// ChatGPT 订阅账号（#2757、#1478、#3936）。拒绝虚拟本地账号假 token。
 pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -253,19 +244,26 @@ pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
         .filter(|value| value.is_object())
         .unwrap_or(&parsed);
     if crate::chatgpt_compat::is_local_login_tokens(tokens)
-        || tokens.get("refresh_token").and_then(Value::as_str) == Some("local-refresh")
+        || tokens.get("refresh_token").and_then(Value::as_str).map(str::trim) == Some("local-refresh")
     {
         bail!("这是 Codex++ 本地虚拟账号的占位凭据，不能导入为 ChatGPT 订阅账号");
     }
     let mut account = account_from_tokens(tokens)?;
-    if account.account_id.is_empty()
-        && let Some(id) = tokens
-            .get("account_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+    if account.email.is_empty()
+        && let Some(email) = non_empty_string_field(&parsed, "email")
     {
-        account.account_id = id.to_string();
+        account.email = email;
+    }
+    if account.plan.is_empty()
+        && let Some(plan) = non_empty_string_field(&parsed, "plan")
+    {
+        account.plan = plan;
+    }
+    if account.account_id.is_empty()
+        && let Some(id) = non_empty_string_field(tokens, "account_id")
+            .or_else(|| non_empty_string_field(&parsed, "account_id"))
+    {
+        account.account_id = id.clone();
         if let Ok(mut doc) = serde_json::from_str::<Value>(&account.auth_contents) {
             if let Some(obj) = doc.get_mut("tokens").and_then(Value::as_object_mut) {
                 obj.insert("account_id".to_string(), json!(id));
@@ -278,12 +276,17 @@ pub fn account_from_auth_json(raw: &str) -> anyhow::Result<ChatGptAccount> {
     Ok(account)
 }
 
+fn plan_display_suffix(plan: &str) -> String {
+    let mut chars = plan.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(first) => format!(" {}{}", first.to_uppercase(), chars.as_str()),
+    }
+}
+
 /// 登录得到的账号做成网关供应商（官方通道，Responses 协议，没有地址和 Key）。
 pub fn chatgpt_relay(account: &ChatGptAccount, models: &[String]) -> RelayProfile {
-    let plan = match account.plan.as_str() {
-        "" => String::new(),
-        plan => format!(" {}", plan[..1].to_uppercase() + &plan[1..]),
-    };
+    let plan = plan_display_suffix(&account.plan);
     let name = if account.email.is_empty() {
         format!("ChatGPT{plan}")
     } else {
@@ -654,7 +657,7 @@ pub fn parse_copilot_token(value: &Value) -> anyhow::Result<CopilotToken> {
         .pointer("/endpoints/api")
         .and_then(Value::as_str)
         .map(|base| base.trim().trim_end_matches('/').to_string())
-        .filter(|base| base.starts_with("https://") && base.contains("githubcopilot.com"))
+        .filter(|base| super::copilot_auto::eligible_base(base))
         .unwrap_or_else(|| COPILOT_DEFAULT_API.to_string());
     Ok(CopilotToken {
         token,
@@ -781,7 +784,14 @@ pub async fn fetch_copilot_models_outcome(
         .json::<Value>()
         .await
         .context("GitHub Copilot 返回的模型列表不是有效 JSON")?;
-    let parsed = parse_copilot_models_outcome(&value);
+    let mut parsed = parse_copilot_models_outcome(&value);
+    // 无手选模型的 Student 账号只公布服务端确认开放的自动档，不将受限模型加回列表。
+    if parsed.models.is_empty() && copilot_plan_label(&token.sku, &token.api_base) == "Copilot Student"
+        && let Some(alias) = super::copilot_auto::discover(token, proxy).await
+            .context("Copilot Student 没有可选的独立模型，无法确认 Copilot Fusion 标准档权限")?
+    {
+        parsed.models.push(alias.into());
+    }
     if parsed.models.is_empty() {
         return Err(copilot_empty_models_error(
             &token.sku,
@@ -906,7 +916,7 @@ pub fn copilot_empty_models_error(
     let plan = copilot_plan_label(sku, api_base);
     if plan == "Copilot Student" {
         return anyhow::anyhow!(
-            "当前账号为 Copilot Student 套餐，GitHub 限制了独立模型选择（仅开放 Copilot Fusion 自动路由），上游未返回可手动选择的独立模型；当前版本暂未适配 Copilot Fusion 路由"
+            "当前账号为 Copilot Student 套餐，GitHub 限制了独立模型选择，上游没有返回可用的 Copilot Fusion 或 Auto 标准档。请检查账号授权并重新同步"
         );
     }
     if picker_disabled_chat_count > 0 {
@@ -1941,10 +1951,7 @@ pub fn chatgpt_api_relay(account: &SiwcAccount, models: &[String]) -> RelayProfi
         "expires_at_ms": account.expires_at_ms,
         "api_base": SIWC_API,
     });
-    let plan = match account.plan.as_str() {
-        "" => String::new(),
-        plan => format!(" {}", plan[..1].to_uppercase() + &plan[1..]),
-    };
+    let plan = plan_display_suffix(&account.plan);
     let who = if account.email.is_empty() {
         &account.subject
     } else {
@@ -2173,11 +2180,25 @@ fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// 账号类供应商的类型（`copilot` / `grok` / `chatgpt-api`）；普通供应商为 None。
+/// 订阅截止时间与登录令牌的有效期无关。
+pub fn subscription_until_ms(relay: &RelayProfile) -> Option<u64> {
+    if !crate::official_login::member_uses_official_login_transport(relay) {
+        return None;
+    }
+    let auth: Value = serde_json::from_str(&relay.auth_contents).ok()?;
+    let claims = jwt_claims(auth.pointer("/tokens/id_token")?.as_str()?);
+    super::quota::parse_rfc3339_ms(
+        claims.pointer("/https:~1~1api.openai.com~1auth/chatgpt_subscription_active_until")?.as_str()?,
+    )
+}
+
 /// 订阅账号的套餐，如「ChatGPT Pro」「Copilot Pro+」「SuperGrok」；不是订阅账号或读不出来时为空。
-/// 只读登录时存下的凭据，不发请求。
+/// 优先使用同账号的 usage 读数，登录时的套餐可能已过期。
 pub fn account_plan(relay: &RelayProfile) -> String {
     if crate::official_login::member_uses_official_login_transport(relay) {
+        if let Some(plan) = super::quota::quota_for_relay(relay).and_then(|quota| quota.plan_type) {
+            return with_plan("ChatGPT", &plan);
+        }
         let value: Value = serde_json::from_str(&relay.auth_contents).unwrap_or(Value::Null);
         let id_token = value
             .pointer("/tokens/id_token")
@@ -2395,6 +2416,15 @@ async fn prepare_copilot(relay: &RelayProfile, value: &Value) -> anyhow::Result<
 mod tests {
     use super::*;
 
+    /// 本机回调端口谁都能连：百分号后跟多字节字符时按原文保留，不能崩掉登录任务。
+    #[test]
+    fn callback_query_survives_percent_before_multibyte_text() {
+        let params = callback_query("GET /auth/callback?code=a%2Fb+c&state=100%中文&x=%E4%B8%AD HTTP/1.1", "/auth/callback").unwrap();
+        assert_eq!(params["code"], "a/b c");
+        assert_eq!(params["state"], "100%中文");
+        assert_eq!(params["x"], "中");
+    }
+
     #[test]
     fn masks_account_names_like_the_manager() {
         assert_eq!(
@@ -2512,6 +2542,8 @@ mod tests {
                 model_prices: Default::default(),
                 model_windows: Default::default(),
                 context_window: None,
+                max_output_tokens: None,
+                model_max_output_tokens: Default::default(),
                 proxy: String::new(),
                 key_rpm: None,
                 key_concurrency: None,
@@ -2928,6 +2960,8 @@ mod tests {
                 model_prices: Default::default(),
                 model_windows: Default::default(),
                 context_window: None,
+                max_output_tokens: None,
+                model_max_output_tokens: Default::default(),
                 proxy: String::new(),
                 key_rpm: None,
                 key_concurrency: None,
@@ -3215,5 +3249,48 @@ mod tests {
         })
         .to_string();
         assert!(account_from_auth_json(&fake).is_err());
+
+        // 顶层平铺格式（#3936）：id_token 无 email 时回退顶层 email，access_token claims 补齐 plan/account_id，且支持带 padding 的 JWT。
+        let padded_header = base64::engine::general_purpose::URL_SAFE.encode(r#"{"alg":"none"}"#);
+        let padded_access_payload = base64::engine::general_purpose::URL_SAFE.encode(
+            json!({
+                "https://api.openai.com/auth": {
+                    "chatgpt_plan_type": "team"
+                }
+            })
+            .to_string(),
+        );
+        let flat = json!({
+            "id_token": format!("{padded_header}.{}.sig", base64::engine::general_purpose::URL_SAFE.encode(r#"{"sub":"user-flat"}"#)),
+            "access_token": format!(" {padded_header}.{padded_access_payload}.sig "),
+            "refresh_token": " rt-flat ",
+            "account_id": "acct-flat-1",
+            "last_refresh": "2026-12-23T00:00:00Z",
+            "email": "flat@example.test",
+            "type": "codex",
+            "expired": "2027-01-01T00:00:00Z"
+        })
+        .to_string();
+        let flat_account = account_from_auth_json(&flat).unwrap();
+        assert_eq!(flat_account.email, "flat@example.test");
+        assert_eq!(flat_account.plan, "team");
+        assert_eq!(flat_account.account_id, "acct-flat-1");
+        let parsed_flat = crate::official_login::official_login_from_auth_contents(&flat_account.auth_contents).unwrap();
+        assert_eq!(parsed_flat.refresh_token, "rt-flat");
+        assert_eq!(parsed_flat.account_id, "acct-flat-1");
+
+        // 纯 API Key 的 auth.json 给出明确提示，不误当成缺失字段的通用错误。
+        let api_key_only = json!({ "OPENAI_API_KEY": "sk-test-placeholder" }).to_string();
+        let err = account_from_auth_json(&api_key_only).unwrap_err().to_string();
+        assert!(err.contains("API Key"), "应提示为 API Key 格式：{err}");
+    }
+
+    #[test]
+    fn plan_display_suffix_handles_empty_ascii_and_multibyte_utf8() {
+        assert_eq!(plan_display_suffix(""), "");
+        assert_eq!(plan_display_suffix("plus"), " Plus");
+        assert_eq!(plan_display_suffix("pro"), " Pro");
+        assert_eq!(plan_display_suffix("专业版"), " 专业版");
+        assert_eq!(plan_display_suffix("élan"), " Élan");
     }
 }

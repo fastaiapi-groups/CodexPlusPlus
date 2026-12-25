@@ -439,6 +439,7 @@ fn apply_model_changes(
     let gone = |name: &str| has_model(&removed, name) && !has_model(&list, name);
     provider.model_prices.retain(|name, _| !gone(name));
     provider.model_windows.retain(|name, _| !gone(name));
+    provider.model_max_output_tokens.retain(|name, _| !gone(name));
     provider.auto_compact.models.retain(|name, _| !gone(name));
     provider.upstream_meta.retain_models(|name| !gone(name));
     provider.relay.model_metadata = prune_model_metadata(&provider.relay.model_metadata, &gone);
@@ -549,11 +550,34 @@ pub async fn preview_provider_models(
     store: &GatewayStore,
     id: &str,
 ) -> anyhow::Result<ModelSyncPreview> {
-    let relay = store
-        .load()?
-        .provider(id)
-        .map(|provider| provider.relay.clone())
+    preview_provider_models_with_key(store, id, None).await
+}
+
+/// 仅为本次模型目录查询选择已保存的 Key，不改变默认凭据或轮换顺序。
+pub fn catalog_relay(
+    store: &GatewayStore,
+    id: &str,
+    key_id: Option<&str>,
+) -> anyhow::Result<RelayProfile> {
+    let gateway = store.load()?;
+    let provider = gateway.provider(id)
         .ok_or_else(|| anyhow::anyhow!("供应商不存在：{id}"))?;
+    let mut relay = provider.relay.clone();
+    if let Some(key) = key_id.map(str::trim).filter(|k| !k.is_empty()) {
+        if provider.credentials.settings_for(key).is_some_and(|settings| settings.disabled) {
+            bail!("这个 Key 已停用，请换一个 Key 获取模型");
+        }
+        super::probe::select_key(&mut relay, Some(key))?;
+    }
+    Ok(relay)
+}
+
+pub async fn preview_provider_models_with_key(
+    store: &GatewayStore,
+    id: &str,
+    key_id: Option<&str>,
+) -> anyhow::Result<ModelSyncPreview> {
+    let relay = catalog_relay(store, id, key_id)?;
     let (upstream, discovered_protocols) = upstream_models_with_protocols_in(store, &relay).await?;
     store_previewed_protocols(store, id, discovered_protocols);
     preview_upstream_sync(store, id, &upstream)
@@ -791,6 +815,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,
@@ -846,6 +872,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,

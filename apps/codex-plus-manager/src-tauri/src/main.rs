@@ -1,12 +1,64 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
+    // 虚拟账号的登录代理：Codex 把本程序当成自己的内核拉起，必须在其它任何处理之前。
+    if let Some(code) = codex_plus_core::codex_login_proxy::run_if_invoked() {
+        std::process::exit(code);
+    }
+    // Windows MSIX 包上下文无控制台启动 helper（issue #3948）：必须在 GUI 与单实例锁之前处理。
+    if let Some(code) = codex_plus_core::packaged_launch::run_packaged_exec_if_invoked() {
+        std::process::exit(code);
+    }
     let args: Vec<_> = std::env::args_os().collect();
     if args
         .get(1)
         .is_some_and(|arg| arg == "--sync-media-environment")
     {
         if codex_plus_core::fastaiapi_media_env::restore().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    // Skydive 按需透明路由守护进程（LaunchDaemon），必须在 GUI、单实例锁和日志之前处理。
+    #[cfg(unix)]
+    if args.get(1).is_some_and(|arg| {
+        arg == codex_plus_core::gateway::skydive::route_watchdog::WATCHDOG_FLAG
+    }) {
+        let socket = args
+            .get(2)
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(
+                    codex_plus_core::gateway::skydive::route_watchdog::DEFAULT_SOCKET_PATH,
+                )
+            });
+        let split_port = args
+            .get(3)
+            .and_then(|arg| arg.to_str())
+            .and_then(|text| text.parse::<u16>().ok())
+            .unwrap_or(codex_plus_core::gateway::skydive::bridge::DEFAULT_SPLIT_PORT);
+        let allowed_uid = args
+            .get(4)
+            .and_then(|arg| arg.to_str())
+            .and_then(|text| text.parse::<u32>().ok());
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(error) => {
+                eprintln!("Skydive 透明路由守护进程运行时初始化失败：{error:#}");
+                std::process::exit(1);
+            }
+        };
+        if let Err(error) = runtime.block_on(
+            codex_plus_core::gateway::skydive::route_watchdog::run_watchdog_daemon(
+                &socket,
+                split_port,
+                allowed_uid,
+            ),
+        ) {
+            eprintln!("Skydive 透明路由守护进程退出：{error:#}");
             std::process::exit(1);
         }
         return;
@@ -83,6 +135,8 @@ fn main() {
     // 卸载器在删除主程序前调用：config.toml 仍指向本机代理时恢复官方配置（issue #406）。
     // 结果只写诊断日志，失败也以 0 退出，不能让卸载器卡住。
     if args.get(1).is_some_and(|arg| arg == "--codex-plus-uninstall-cleanup") {
+        // 若此前异常退出遗留了 Skydive Tasks 隔离指向，卸载前恢复为官方目录。
+        codex_plus_core::gateway::skydive::vault::recover_stale_relay_profile();
         // 先把走网关的 Agent（Codex / Claude Code / Grok）恢复成直连：卸载后网关不在了。
         // 失败只记日志，万一 panic 也接住，不影响下面的清理。
         let _ = std::panic::catch_unwind(codex_plus_manager_lib::restore_gateway_for_uninstall);
@@ -207,11 +261,8 @@ fn main() {
             codex_plus_manager_lib::focus_existing_manager_window();
         }
     }
-    if std::env::args().any(|arg| arg == "--show-update") {
-        unsafe {
-            std::env::set_var("CODEX_PLUS_SHOW_UPDATE", "1");
-        }
-    }
+    // `--show-update` 已由 `commands::startup_should_show_update()` 直接从 `std::env::args()`
+    // （并兼容外部 `CODEX_PLUS_SHOW_UPDATE=1`）读取，无需在此处 `set_var`。
     codex_plus_manager_lib::run();
 }
 
@@ -254,7 +305,9 @@ fn claude_extension_options(args: &[std::ffi::OsString]) -> anyhow::Result<Claud
 fn run_claude_extension_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     let options = claude_extension_options(args)?;
     if let Some(directory) = options.state_dir {
-        // 独立 stdio 入口尚未启动线程；插件必须使用所属管理器的状态目录。
+        // SAFETY: 独立 stdio 入口在 `main()` 最早阶段同步进入（此前仅执行
+        // `codex_login_proxy::run_if_invoked()` 的路径检查与 `args_os()`，未启动任何线程
+        // 或异步运行时），此时修改进程环境变量不存在并发读写竞态；插件必须使用所属管理器的状态目录。
         unsafe { std::env::set_var(codex_plus_core::paths::STATE_DIR_ENV, directory) };
     }
     codex_plus_core::extension_claude::run_mcp_cli(options.settings_path)

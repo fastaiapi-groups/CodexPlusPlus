@@ -61,6 +61,13 @@ const cachedHelperFixtures = () => [
   interactivePrepFixtures()[2],
 ];
 
+// 26.1215.61830 结构：UI 缓存分支中 hostId 缺省值由变量内联为字面量 "local"。
+const literalLocalHostFixtures = () => cachedHelperFixtures().map((item) => (
+  item.key === "UI"
+    ? { ...item, source: item.source.replace('fallback="local",host=arg?.hostId??fallback,', 'host=arg?.hostId??"local",') }
+    : item
+));
+
 function load(source, window, dependency) {
   const factory = source.startsWith("function(")
     ? vm.runInNewContext(`(${source})`, { window })
@@ -162,7 +169,7 @@ test("Rspack rejects invalid, shadowed and already patched factories", () => {
   }
 });
 
-for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures], ["interactive-prep", interactivePrepFixtures], ["cached-helper-26.1212", cachedHelperFixtures]]) {
+for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures], ["interactive-prep", interactivePrepFixtures], ["cached-helper-26.1212", cachedHelperFixtures], ["literal-local-host-26.1215", literalLocalHostFixtures]]) {
   test(`Rspack ${shape} UI and request access preserve auth, host and opt-in boundaries`, async () => {
     const factories = rspack.planFactories(makeFixtures()).factories;
     for (const enabled of [true, false]) for (const localApi of [true, false]) {
@@ -678,4 +685,142 @@ test("Rspack 26.1212 cached helper ui-access and direct-call request-access pres
     assert.equal(failed.diagnostics.reason, "incomplete-gates", before);
     assert.equal(failed.diagnostics.matches["ui-access"], 0, before);
   }
+});
+
+test("Rspack 26.1215 discovers runtime at 24th entry and matches literal local host fallback (#3908)", async () => {
+  const window = context(true, false);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "native-fast-rspack.js"), "utf8"), { window, Error, URL });
+  const api = window.__codexPlusNativeFastUnlock;
+  const runtimeUrl = "app://-/assets/348410.56251b834d.js";
+  const leading = Array.from({ length: 23 }, (_, index) => `app://-/assets/${100000 + index}.a${index.toString(16).padStart(4, "0")}.js`);
+  const fetched = [];
+  const prepared = await api.prepareDocumentModules({
+    location: new URL("app://-/index.html"),
+    document: { scripts: [...leading, runtimeUrl].map(src => ({ src })) },
+    fetchText: async value => {
+      fetched.push(value);
+      return value === runtimeUrl ? reorderedRuntimeSource : chunkSource;
+    },
+    readRspackFactories: async () => literalLocalHostFixtures(),
+  });
+  assert.equal(prepared.ok, true, JSON.stringify(prepared.diagnostics));
+  assert.equal(prepared.diagnostics.rewriters.fast, "patched");
+  assert.deepEqual({ ...prepared.diagnostics.matches }, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 1,
+  });
+  assert.ok(fetched.includes(runtimeUrl), "第 24 个入口脚本必须进入扫描");
+  assert.equal(prepared.modules[0].url, "app://-/assets/782259.abcdef.js");
+
+  // 超过扫描预算的异常页面仍覆盖尾部 runtime，并保持同源与扫描上限约束。
+  const overflowLeading = Array.from({ length: 79 }, (_, index) => `app://-/assets/${200000 + index}.b${index.toString(16).padStart(4, "0")}.js`);
+  const overflowFetched = [];
+  const overflowPrepared = await api.prepareDocumentModules({
+    location: new URL("app://-/index.html"),
+    document: { scripts: [...overflowLeading, runtimeUrl].map(src => ({ src })) },
+    fetchText: async value => {
+      overflowFetched.push(value);
+      return value === runtimeUrl ? reorderedRuntimeSource : chunkSource;
+    },
+    readRspackFactories: async () => literalLocalHostFixtures(),
+  });
+  assert.equal(overflowPrepared.ok, true, JSON.stringify(overflowPrepared.diagnostics));
+  assert.ok(overflowFetched.includes(runtimeUrl), "尾部 runtime 在超限页面也应被扫描");
+  assert.ok(overflowFetched.length <= 65, `应保持扫描上限，实际读取 ${overflowFetched.length} 次`);
+
+  // 缺省 hostId 走 "local" 字面量时放行本机 apiKey，remote 与关闭开关仍严格拒绝。
+  const plan = rspack.planFactories(literalLocalHostFixtures());
+  assert.equal(plan.ok, true, JSON.stringify(plan.diagnostics));
+  for (const factory of plan.factories) {
+    new vm.Script(factory.source.startsWith("function(") ? `(${factory.source})` : `({${factory.source}})`);
+  }
+  const ui = load(plan.factories.find(f => f.key === "UI").source, window, {
+    account: () => ({ authMethod: "apiKey" }),
+  });
+  assert.deepEqual({ ...ui({}).serviceTierAccess }, { fast: true });
+  assert.deepEqual({ ...ui({ hostId: "local" }).serviceTierAccess }, { fast: true });
+  assert.equal(ui({ hostId: "remote" }).serviceTierAccess, null);
+  window.__codexPlusNativeFastUnlock.runtime.update({ enhancementsEnabled: false, codexAppNativeFastUnlock: true });
+  assert.equal(ui({}).serviceTierAccess, null);
+
+  // 非 "local" 的其他字符串字面量兜底仍安全拒绝。
+  const nonLocal = literalLocalHostFixtures();
+  nonLocal[0].source = nonLocal[0].source.replace('arg?.hostId??"local"', 'arg?.hostId??"remote"');
+  const rejected = rspack.planFactories(nonLocal);
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.diagnostics.reason, "incomplete-gates");
+  assert.equal(rejected.diagnostics.matches["ui-access"], 0);
+
+  // 旧版非缓存 UI 形态出现 "local" 字面量兜底同样兼容，且与新版并存时判为 ambiguous-gates。
+  const legacyLiteral = fixtures().map((item) => (
+    item.key === "UI"
+      ? { ...item, source: item.source.replace('fallback="local",host=arg?.hostId??fallback,', 'host=arg?.hostId??"local",') }
+      : item
+  ));
+  assert.equal(rspack.planFactories(legacyLiteral).ok, true);
+  const duplicated = [...literalLocalHostFixtures(), { key: "LegacyLiteralUI", source: legacyLiteral[0].source.replace(/^UI/, "LegacyLiteralUI") }];
+  const dupPlan = rspack.planFactories(duplicated);
+  assert.equal(dupPlan.ok, false);
+  assert.equal(dupPlan.diagnostics.reason, "ambiguous-gates");
+  assert.equal(dupPlan.diagnostics.matches["ui-access"], 2);
+});
+
+test("Rspack 26.1215 patches optional model-speed-restore gate, member host fallback, and keeps Fast waiting when picker is absent", async () => {
+  const modelSpeedFactory = {
+    key: "ModelSpeed",
+    source: 'ModelSpeed(e,t,n){const tierHelper=n.tierHelper,ui=n.ui,reqKey=n.reqKey;let storageKey="composer-speed-by-model-v1";e.exports={restore:function(scope,auth,host,profile,model,localSpeeds){let owner={model:model.model,key:storageKey};if(null==owner||null==auth)return;let saved=localSpeeds?.get(model.model)??"priority";if(null==saved)return;let tier=tierHelper.resolve(model,saved);if(null==tier||!ui.isOfficial(auth.authMethod))return{tier:null,owner:owner};let query={hostId:host,authMethod:auth.authMethod},state=scope.get(reqKey,query),check=data=>data?.fast?tier:null;return state.isLoading?{tier:null,owner:owner,pending:Promise.resolve(check(state.data))}:{tier:check(state.data),owner:owner}}}}',
+  };
+  const withMemberHost = literalLocalHostFixtures().map((item) => (
+    item.key === "UI"
+      ? { ...item, source: item.source.replace('arg?.hostId??"local"', 'arg?.hostId??n.defaultHost') }
+      : item
+  ));
+  const plan = rspack.planFactories([...withMemberHost, modelSpeedFactory]);
+  assert.equal(plan.ok, true, JSON.stringify(plan.diagnostics));
+  assert.deepEqual(plan.diagnostics.matches, {
+    "ui-access": 1,
+    "request-access": 1,
+    "queue-default-access": 1,
+    "queue-explicit-access": 1,
+    "model-speed-restore": 1,
+  });
+
+  const window = context(true, false);
+  const ui = load(plan.factories.find(f => f.key === "UI").source, window, {
+    defaultHost: "local",
+    account: () => ({ authMethod: "apikey" }),
+  });
+  assert.deepEqual({ ...ui({}).serviceTierAccess }, { fast: true });
+  assert.equal(ui({ hostId: "remote" }).serviceTierAccess, null);
+
+  const modelSpeed = load(plan.factories.find(f => f.key === "ModelSpeed").source, window, {
+    tierHelper: { resolve: (_m, s) => s },
+    ui: { isOfficial: auth => auth === "chatgpt" },
+    reqKey: "req",
+  });
+  const scope = { get: () => ({ isLoading: false, data: { fast: true } }) };
+  const model = { model: "gpt-6.3-astra" };
+  assert.equal(modelSpeed.restore(scope, { authMethod: "apikey" }, "local", null, model).tier, "priority");
+  assert.equal(modelSpeed.restore(scope, { authMethod: "apikey" }, "remote", null, model).tier, null);
+  assert.equal(modelSpeed.restore(scope, { authMethod: "copilot" }, "local", null, model).tier, null);
+  window.__codexPlusNativeFastUnlock.runtime.update({ enhancementsEnabled: false, codexAppNativeFastUnlock: true });
+  assert.equal(modelSpeed.restore(scope, { authMethod: "apikey" }, "local", null, model).tier, null);
+  assert.equal(modelSpeed.restore(scope, { authMethod: "chatgpt" }, "local", null, model).tier, "priority");
+
+  // 重复出现 model-speed-restore 门控时仍安全拒绝（ambiguous-gates）。
+  const dupSpeed = rspack.planFactories([
+    ...withMemberHost,
+    modelSpeedFactory,
+    { key: "ModelSpeed2", source: modelSpeedFactory.source.replace(/^ModelSpeed/, "ModelSpeed2") },
+  ]);
+  assert.equal(dupSpeed.ok, false);
+  assert.equal(dupSpeed.diagnostics.reason, "ambiguous-gates");
+  assert.equal(dupSpeed.diagnostics.matches["model-speed-restore"], 2);
+
+  // 同时开启 fast 与 picker 时，picker 缺失不得截断 fast 的冷启动等待。
+  const delayedSource = `export const __webpack_require__={m:{}};setTimeout(()=>Object.assign(__webpack_require__.m,{${fixtures().map(f => f.source).join(",")}}),20);`;
+  const waited = await rspack.readFactories("data:text/javascript," + encodeURIComponent(delayedSource), 5, { fast: true, picker: true });
+  assert.equal(rspack.planFactories(waited).ok, true);
 });

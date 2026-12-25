@@ -66,6 +66,17 @@ pub fn mark_main_window_loading() {
     MAIN_WINDOW_READY.store(false, Ordering::SeqCst);
 }
 
+/// 主窗口前端是否已经发出首帧就绪信号。
+pub fn is_main_window_ready() -> bool {
+    MAIN_WINDOW_READY.load(Ordering::SeqCst)
+}
+
+/// 显示主窗口前是否应先等待前端就绪：刚重建的新窗口或尚未就绪的隐藏窗口都先等首帧，
+/// 避免轻量模式重建窗口或启动期间提前把未渲染完的窗口翻出来闪白（#3909）。
+pub fn should_wait_for_ready_before_show(created: bool, is_ready: bool) -> bool {
+    created || !is_ready
+}
+
 /// 取消尚未执行的销毁（窗口被重新打开、获得焦点或要处理快捷面板的请求）。
 pub fn cancel_pending_release() {
     RELEASE_GENERATION.fetch_add(1, Ordering::SeqCst);
@@ -181,6 +192,16 @@ fn wait_until_ready(timeout: Duration) -> bool {
 
 /// 快捷面板发请求前调用：主窗口不在就按原配置重建（保持隐藏），等前端注册好监听再返回。
 /// 返回主窗口是否就绪；超时也返回，面板照常发请求，由面板自己的超时兜底。
+/// 等主窗口前端就绪（超过上限也返回，调用方负责兜底显示窗口）。
+pub async fn main_window_wait_ready() {
+    let _ = tauri::async_runtime::spawn_blocking(|| {
+        wait_until_ready(READY_TIMEOUT);
+    })
+    .await;
+}
+
+/// 快捷面板发请求前调用：主窗口不在就按原配置重建（保持隐藏），等前端注册好监听再返回。
+/// 返回主窗口是否就绪；超时也返回，面板照常发请求，由面板自己的超时兜底。
 #[tauri::command]
 pub async fn main_window_prepare<R: Runtime>(app: AppHandle<R>) -> bool {
     // 有请求要处理：先别销毁，处理完由主窗口重新排期。
@@ -232,4 +253,17 @@ pub fn set_lightweight_mode_enabled(enabled: bool) -> Result<bool, String> {
 /// 重新从 gateway.json 读开关（例如导入了设置）。
 pub fn refresh_from_disk() {
     cache().store(read_enabled_from_disk(), Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wait_for_ready_before_show;
+
+    #[test]
+    fn waits_for_ready_on_recreated_or_unready_window_only() {
+        assert!(should_wait_for_ready_before_show(true, false));
+        assert!(should_wait_for_ready_before_show(true, true));
+        assert!(should_wait_for_ready_before_show(false, false));
+        assert!(!should_wait_for_ready_before_show(false, true));
+    }
 }

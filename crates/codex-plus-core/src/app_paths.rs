@@ -46,32 +46,37 @@ pub(crate) const OPENAI_PACKAGE_FAMILY_NAMES: &[&str] = &[
     "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
 ];
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RegisteredWindowsPackage {
     pub full_name: String,
     pub install_location: PathBuf,
 }
 
+/// ChatGPT Classic 主可执行文件名（不包含 Codex 工作区）。
+const CHATGPT_CLASSIC_EXECUTABLE: &str = "ChatGPT Classic.exe";
+
 const APP_PACKAGE_SPECS: &[AppPackageSpec] = &[
     AppPackageSpec {
         identity: "OpenAI.Codex",
         app_id: "App",
         executable_names: CODEX_PACKAGE_EXECUTABLES,
-        priority: 1,
+        // Windows 微软商店中 OpenAI.Codex 才是包含 Codex 与 Skydive 的新版合体 ChatGPT 宿主。
+        priority: 2,
     },
     AppPackageSpec {
         identity: "OpenAI.CodexBeta",
         app_id: "App",
         executable_names: CODEX_PACKAGE_EXECUTABLES,
-        priority: 1,
+        priority: 2,
     },
     AppPackageSpec {
         identity: "OpenAI.ChatGPT-Desktop",
         app_id: "App",
         executable_names: CODEX_PACKAGE_EXECUTABLES,
-        // Codex 已迁移为新的 ChatGPT Desktop；同机并存时优先新宿主。
-        priority: 2,
+        // Windows 微软商店中 OpenAI.ChatGPT-Desktop 实为 ChatGPT Classic（app\ChatGPT Classic.exe）；
+        // 仅保留较低优先级以兼容非 Classic 历史/特殊包，同机并存或 ACL 不可读时绝不压过 OpenAI.Codex。
+        priority: 1,
     },
 ];
 
@@ -83,6 +88,9 @@ pub fn find_latest_codex_app_dir(root: &Path) -> Option<PathBuf> {
         .filter(|path| path.is_dir())
         .filter_map(|path| {
             let spec = package_spec_from_path(&path)?;
+            if is_chatgpt_classic_package(&path) {
+                return None;
+            }
             let version = version_tuple(&path)?;
             let app_dir = package_entry_dir(&path, spec)?;
             Some((spec.priority, version, app_dir))
@@ -103,14 +111,7 @@ pub fn find_latest_codex_app_dir_from_roots(roots: &[PathBuf]) -> Option<PathBuf
 pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        // 注册信息是 Store 当前状态的权威来源；查询失败时再退回目录扫描。
-        if let Ok(Some(appx)) = find_latest_codex_app_dir_from_appx_package() {
-            return Some(appx);
-        }
-        windows_app_package_roots()
-            .iter()
-            .filter_map(|root| find_latest_codex_app_dir(root))
-            .max_by(compare_app_dir_candidates)
+        windows_codex_app_dirs().into_iter().next()
     }
 
     #[cfg(target_os = "macos")]
@@ -130,13 +131,45 @@ pub fn find_latest_codex_app_dir_default() -> Option<PathBuf> {
 
 
 }
+/// 按常规启动顺序枚举当前用户注册的桌面端，允许组件探测检查其他并存版本。
 #[cfg(windows)]
-fn find_latest_codex_app_dir_from_appx_package() -> anyhow::Result<Option<PathBuf>> {
-    Ok(registered_windows_packages()?
+pub fn windows_codex_app_dirs() -> Vec<PathBuf> {
+    if let Ok(packages) = registered_windows_packages() {
+        let registered = ordered_appx_dirs(packages);
+        if !registered.is_empty() {
+            return registered;
+        }
+    }
+    // 查询失败或没有可用的注册包时，保持原有的目录扫描回退。
+    windows_app_package_roots()
+        .iter()
+        .filter_map(|root| find_latest_codex_app_dir(root))
+        .max_by(compare_app_dir_candidates)
+        .into_iter()
+        .collect()
+}
+
+#[cfg(any(windows, test))]
+fn ordered_appx_dirs(packages: Vec<RegisteredWindowsPackage>) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = packages
         .into_iter()
         .filter(|package| is_supported_windows_app_package_name(&package.full_name))
-        .filter_map(|package| normalize_codex_app_path(&package.install_location))
-        .max_by(compare_app_dir_candidates))
+        .filter_map(|package| {
+            normalize_codex_app_path(&package.install_location).or_else(|| {
+                // WindowsApps 目录受 ACL 保护导致 stat 返回 PermissionDenied 时，
+                // 仍保留已注册官方包路径，交由上层进入 Unverified 确认流程而非误报未安装。
+                let denied = std::fs::metadata(&package.install_location)
+                    .err()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
+                (denied && is_codex_store_package_dir(&package.install_location))
+                    .then_some(package.install_location)
+            })
+        })
+        .collect();
+    paths.sort_by(compare_app_dir_candidates);
+    paths.reverse(); // 同一优先级和版本时仍取原先 max_by 最后遇到的项。
+    paths.dedup();
+    paths
 }
 
 #[cfg(windows)]
@@ -145,13 +178,19 @@ pub(crate) fn registered_windows_packages() -> anyhow::Result<Vec<RegisteredWind
     query_registered_windows_packages()
 }
 
-#[cfg(windows)]
-fn query_registered_windows_packages() -> anyhow::Result<Vec<RegisteredWindowsPackage>> {
+#[cfg(any(windows, test))]
+fn collect_registered_windows_packages(
+    family_names: &[&str],
+    mut full_names_for_family: impl FnMut(&str) -> anyhow::Result<Vec<String>>,
+    mut path_by_full_name: impl FnMut(&str) -> anyhow::Result<PathBuf>,
+) -> anyhow::Result<Vec<RegisteredWindowsPackage>> {
     let mut packages = Vec::new();
-    for family_name in OPENAI_PACKAGE_FAMILY_NAMES {
-        for full_name in package_full_names_for_family(family_name)? {
-            let install_location = package_path_by_full_name(&full_name)
-                .with_context(|| format!("failed to resolve registered package {full_name}"))?;
+    for family_name in family_names {
+        for full_name in full_names_for_family(family_name)? {
+            // 单个包路径解析失败（如残留/卸载中的包）时跳过，不能中断其他已注册包的枚举（#3869）。
+            let Ok(install_location) = path_by_full_name(&full_name) else {
+                continue;
+            };
             packages.push(RegisteredWindowsPackage {
                 full_name,
                 install_location,
@@ -159,6 +198,15 @@ fn query_registered_windows_packages() -> anyhow::Result<Vec<RegisteredWindowsPa
         }
     }
     Ok(packages)
+}
+
+#[cfg(windows)]
+fn query_registered_windows_packages() -> anyhow::Result<Vec<RegisteredWindowsPackage>> {
+    collect_registered_windows_packages(
+        OPENAI_PACKAGE_FAMILY_NAMES,
+        package_full_names_for_family,
+        package_path_by_full_name,
+    )
 }
 
 #[cfg(windows)]
@@ -307,10 +355,73 @@ pub fn find_macos_codex_app(search_roots: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// 枚举所有匹配的 macOS 官方桌面应用（含固定名称、一级子目录与按 CFBundleIdentifier 匹配的改名包）。
+///
+/// 先复用 `macos_app_candidates` 收录已知名称及一级子目录，再按 `CFBundleIdentifier`
+/// 扫描改名（如 `ChatGPT 2.app`）或分组安装的 `.app`，全部经 `normalize_codex_app_path`
+/// 校验并去重（#3869）。
+pub fn find_macos_codex_apps(search_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut apps = Vec::new();
+    for root in search_roots {
+        for candidate in macos_app_candidates(root) {
+            if candidate.is_dir()
+                && let Some(normalized) = normalize_codex_app_path(&candidate)
+                && !apps.contains(&normalized)
+            {
+                apps.push(normalized);
+            }
+        }
+    }
+    for root in search_roots {
+        collect_macos_codex_apps_by_bundle_id(root, 0, &mut apps);
+    }
+    apps
+}
+
 /// 递归深度上限：一层子目录足够覆盖 `/Applications/OpenAI/Codex.app` 这类
 /// 分组安装，又不会在大目录树上耗时。
-#[cfg(not(windows))]
 const MACOS_BUNDLE_SEARCH_MAX_DEPTH: usize = 1;
+
+fn collect_macos_codex_apps_by_bundle_id(root: &Path, depth: usize, apps: &mut Vec<PathBuf>) {
+    if root.extension() == Some(OsStr::new("app")) {
+        if root.is_dir()
+            && is_codex_bundle_identifier(root)
+            && let Some(normalized) = normalize_codex_app_path(root)
+            && !apps.contains(&normalized)
+        {
+            apps.push(normalized);
+        }
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut directories: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .collect();
+    // 目录顺序由文件系统给出，不保证稳定；排序让同一棵树上的结果可复现。
+    directories.sort();
+    for path in &directories {
+        if path.extension() == Some(OsStr::new("app"))
+            && is_codex_bundle_identifier(path)
+            && let Some(normalized) = normalize_codex_app_path(path)
+            && !apps.contains(&normalized)
+        {
+            apps.push(normalized);
+        }
+    }
+    if depth >= MACOS_BUNDLE_SEARCH_MAX_DEPTH {
+        return;
+    }
+    for path in &directories {
+        if path.extension() == Some(OsStr::new("app")) {
+            continue;
+        }
+        collect_macos_codex_apps_by_bundle_id(path, depth + 1, apps);
+    }
+}
 
 #[cfg(not(windows))]
 fn find_macos_codex_app_by_bundle_id(root: &Path, depth: usize) -> Option<PathBuf> {
@@ -343,11 +454,9 @@ fn find_macos_codex_app_by_bundle_id(root: &Path, depth: usize) -> Option<PathBu
 
 /// 官方桌面应用的 bundle id。Codex 已并入 ChatGPT Desktop，两个都认
 /// （与 APP_PACKAGE_SPECS 里的 identity 列表保持一致）。
-#[cfg(not(windows))]
 const MACOS_CODEX_BUNDLE_IDENTIFIERS: &[&str] =
     &["com.openai.codex", "com.openai.chat", "com.openai.chatgpt"];
 
-#[cfg(not(windows))]
 fn is_codex_bundle_identifier(app_dir: &Path) -> bool {
     let Some(bundle_id) = macos_app_plist_value(app_dir, "CFBundleIdentifier") else {
         return false;
@@ -524,35 +633,83 @@ pub fn resolve_codex_app_dir(app_dir: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Search for standalone Codex installations (non-MS Store).
+/// Search for standalone Codex / ChatGPT Desktop installations (non-MS Store).
 ///
 /// Common paths:
 /// - %LOCALAPPDATA%\OpenAI\Codex\bin\  (standalone installer)
 /// - %LOCALAPPDATA%\OpenAI\Codex\      (user data root)
 /// - %LOCALAPPDATA%\Programs\OpenAI\Codex\ (alternative)
+/// - %LOCALAPPDATA%\Programs\ChatGPT\ / %ProgramFiles%\ChatGPT\ / %ProgramFiles%\OpenAI\ChatGPT\
 pub fn find_standalone_codex_app_dir() -> Option<PathBuf> {
-    let local_appdata = std::env::var_os("LOCALAPPDATA")?;
+    if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+        let local = PathBuf::from(local_appdata);
+        let candidates = [
+            local.join("OpenAI").join("Codex").join("bin"),
+            local.join("OpenAI").join("Codex"),
+            local.join("Programs").join("OpenAI").join("Codex"),
+        ];
 
-    let candidates: &[PathBuf] = &[
-        PathBuf::from(&local_appdata)
-            .join("OpenAI")
-            .join("Codex")
-            .join("bin"),
-        PathBuf::from(&local_appdata).join("OpenAI").join("Codex"),
-        PathBuf::from(&local_appdata)
-            .join("Programs")
-            .join("OpenAI")
-            .join("Codex"),
-    ];
-
-    for candidate in candidates {
-        if let Some(path) = normalize_codex_app_path(candidate) {
-            if build_codex_executable(&path).exists() {
-                return Some(path);
+        for candidate in &candidates {
+            if let Some(path) = normalize_codex_app_path(candidate) {
+                if build_codex_executable(&path).exists() {
+                    return Some(path);
+                }
             }
         }
     }
-    None
+
+    windows_standalone_chatgpt_app_dirs()
+        .into_iter()
+        .find(|path| build_codex_executable(path).exists())
+}
+
+/// 枚举 Windows 独立安装的 ChatGPT 桌面端候选目录（非 Microsoft Store，#3869）。
+pub fn windows_standalone_chatgpt_app_dirs() -> Vec<PathBuf> {
+    let env_abs = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let local_appdata = env_abs("LOCALAPPDATA");
+    let program_files = env_abs("ProgramFiles");
+    let program_w6432 = env_abs("ProgramW6432");
+    windows_standalone_chatgpt_app_dirs_from(
+        local_appdata.as_deref(),
+        program_files.as_deref(),
+        program_w6432.as_deref(),
+    )
+}
+
+/// 纯路径版本的 Windows 独立 ChatGPT 桌面端候选目录探测，便于跨平台单测。
+pub fn windows_standalone_chatgpt_app_dirs_from(
+    local_appdata: Option<&Path>,
+    program_files: Option<&Path>,
+    program_w6432: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+    if let Some(root) = local_appdata.filter(|path| path.is_absolute()) {
+        raw.push(root.join("OpenAI").join("ChatGPT").join("bin"));
+        raw.push(root.join("OpenAI").join("ChatGPT"));
+        raw.push(root.join("Programs").join("OpenAI").join("ChatGPT"));
+        raw.push(root.join("Programs").join("ChatGPT"));
+    }
+    for root in [program_files, program_w6432]
+        .into_iter()
+        .flatten()
+        .filter(|path| path.is_absolute())
+    {
+        raw.push(root.join("ChatGPT"));
+        raw.push(root.join("OpenAI").join("ChatGPT"));
+    }
+    let mut found = Vec::new();
+    for candidate in raw {
+        if let Some(normalized) = normalize_codex_app_path(&candidate)
+            && !found.contains(&normalized)
+        {
+            found.push(normalized);
+        }
+    }
+    found
 }
 
 /// Finds the CLI shipped by the standalone Codex installer.
@@ -605,6 +762,10 @@ pub fn describe_codex_app_dir_rejection(path: &Path) -> String {
     }
     if path.is_file() {
         return "这是一个文件；请选择 Codex 应用目录或目录内的可执行文件".to_string();
+    }
+    if is_chatgpt_classic_package(path) {
+        return "该路径是 ChatGPT Classic（不包含 Codex），请选择新版 ChatGPT（OpenAI.Codex）"
+            .to_string();
     }
     #[cfg(target_os = "linux")]
     let expected_executables = "ChatGPT / chatgpt / Codex / codex";
@@ -784,7 +945,7 @@ fn normalize_codex_app_path_inner(path: &Path, allow_canonicalize: bool) -> Opti
     }
 
     if path.extension() == Some(OsStr::new("app")) {
-        return Some(path.to_path_buf());
+        return path.is_dir().then(|| path.to_path_buf());
     }
 
     if path.is_file() {
@@ -802,6 +963,10 @@ fn normalize_codex_app_path_inner(path: &Path, allow_canonicalize: bool) -> Opti
         {
             return normalize_codex_app_path_inner(&canonical, false);
         }
+        return None;
+    }
+
+    if is_chatgpt_classic_package(path) {
         return None;
     }
 
@@ -1064,9 +1229,14 @@ pub(crate) fn is_codex_store_package_dir(path: &Path) -> bool {
 pub fn build_codex_executable(app_dir: &Path) -> PathBuf {
     if app_dir.extension() == Some(OsStr::new("app")) {
         let macos_dir = app_dir.join("Contents").join("MacOS");
-        if let Some(executable) = macos_app_plist_value(app_dir, "CFBundleExecutable")
-            .filter(|value| !value.contains('/') && !value.contains('\\'))
-        {
+        if let Some(executable) = macos_app_plist_value(app_dir, "CFBundleExecutable").filter(
+            |value| {
+                !value.is_empty()
+                    && !matches!(value.as_str(), "." | "..")
+                    && !value.contains('/')
+                    && !value.contains('\\')
+            },
+        ) {
             return macos_dir.join(executable);
         }
         return macos_dir.join("Codex");
@@ -1091,13 +1261,14 @@ pub fn find_bundled_codex_cli(app_dir: &Path) -> Option<PathBuf> {
     let mut candidates = if app_dir.extension() == Some(OsStr::new("app")) {
         let resources = app_dir.join("Contents/Resources");
         vec![
-            resources.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
             resources.join("codex-cli/bin/codex"),
+            resources.join("codex-cli/CodexCLI.app/Contents/MacOS/codex"),
             resources.join("codex"),
         ]
     } else {
         vec![
             app_dir.join("resources").join("codex.exe"),
+            app_dir.join("resources").join("codex-cli").join("bin").join("codex.exe"),
             app_dir.join("Resources").join("codex.exe"),
             app_dir.join("resources").join("codex"),
             app_dir.join("Resources").join("codex"),
@@ -1280,6 +1451,29 @@ pub fn packaged_app_user_model_id(app_dir: &Path) -> Option<String> {
     packaged_app_user_model_id_when_registered(app_dir, app_dir_is_registered_package)
 }
 
+/// 严格校验该目录确实在当前用户的 Windows 已注册包列表中，才返回 AUMID（#3869）。
+///
+/// 与 [`packaged_app_user_model_id`] 的区别：查询系统注册包失败时返回 `None` 而非保守放行，
+/// 供 Skydive 在 WindowsApps ACL 不可读（`Unverified`）时确认目标确实是已注册的官方包。
+pub fn verified_registered_packaged_aumid(app_dir: &Path) -> Option<String> {
+    #[cfg(windows)]
+    {
+        let Ok(packages) = registered_windows_packages() else {
+            return None;
+        };
+        packaged_app_user_model_id_when_registered(app_dir, |package_dir| {
+            packages
+                .iter()
+                .any(|package| same_windows_path(&package.install_location, package_dir))
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app_dir;
+        None
+    }
+}
+
 /// 只做推导：从目录名与 manifest 得出 AUMID，**不校验**包是否已在系统注册。
 ///
 /// 生产路径请用 [`packaged_app_user_model_id`]，它会先确认包确实已注册。目录名长得
@@ -1311,7 +1505,7 @@ fn packaged_app_user_model_id_when_registered(
     // 注册判定针对包目录本身（`…\OpenAI.Codex_<版本>_x64__<publisher>`），
     // 而不是它下面的 `app` 子目录——MSIX 注册记录的是安装位置。
     let package_dir = packaged_package_dir(app_dir)?;
-    if !is_registered(package_dir) {
+    if !is_registered(package_dir) || is_chatgpt_classic_package(package_dir) {
         return None;
     }
     // 新版 ChatGPT-Desktop 可能改变包内 Application Id（参见 #2148 的 0x80270254 报错），
@@ -1361,8 +1555,9 @@ fn app_dir_is_registered_package(package_dir: &Path) -> bool {
 fn same_windows_path(left: &Path, right: &Path) -> bool {
     fn normalize(path: &Path) -> String {
         // 先用 canonicalize 归一化 `..`、短名与符号链接；失败（WindowsApps 的 ACL
-        // 常让第三方进程读不到）时退回字符串比较，去掉分隔符差异与尾部分隔符。
+        // 常让第三方进程读不到）时退回字符串比较，统一剥离 `\\?\` verbatim 前缀、分隔符差异与尾部分隔符。
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let path = crate::paths::strip_verbatim_prefix(&path);
         path.to_string_lossy()
             .replace('/', "\\")
             .trim_end_matches('\\')
@@ -1375,9 +1570,64 @@ fn packaged_manifest_app_id(app_dir: &Path) -> Option<String> {
     if let Some((app_id, _)) = packaged_manifest_application(app_dir) {
         return Some(app_id);
     }
+    if is_chatgpt_classic_package(app_dir) {
+        return None;
+    }
     let package_dir = packaged_package_dir(app_dir)?;
     let manifest = std::fs::read_to_string(package_dir.join("AppxManifest.xml")).ok()?;
     manifest_first_application_id(&manifest)
+}
+
+/// 判断给定目录（包根目录或其 `app` 子目录）是否为不含 Codex 的 ChatGPT Classic 包。
+///
+/// 判据保持保守，避免在 WindowsApps ACL 受限时误伤：
+/// - 优先读 `AppxManifest.xml`：只要清单里存在受支持的 Codex 桌面入口就返回 `false`，
+///   否则若声明了 `ChatGPT Classic.exe` 入口则返回 `true`；
+/// - 清单缺失或不可读时，仅当入口目录可读且确含 `ChatGPT Classic.exe`、同时不含任何
+///   受支持的 Codex 可执行文件时返回 `true`。
+pub(crate) fn is_chatgpt_classic_package(path: &Path) -> bool {
+    let Some(package_dir) = packaged_package_dir(path) else {
+        return false;
+    };
+    if let Ok(manifest) = std::fs::read_to_string(package_dir.join("AppxManifest.xml")) {
+        if manifest_supported_application(package_dir, &manifest).is_some() {
+            return false;
+        }
+        if manifest_declares_classic_executable(&manifest) {
+            return true;
+        }
+    }
+    let app_dir = package_dir.join("app");
+    let exe_dir = if app_dir.is_dir() {
+        app_dir.as_path()
+    } else {
+        package_dir
+    };
+    exe_dir.join(CHATGPT_CLASSIC_EXECUTABLE).is_file()
+        && !CODEX_PACKAGE_EXECUTABLES
+            .iter()
+            .any(|name| exe_dir.join(name).is_file())
+}
+
+fn manifest_declares_classic_executable(manifest: &str) -> bool {
+    manifest_application_tags(manifest).into_iter().any(|tag| {
+        xml_attribute_value(tag, "Executable").is_some_and(|executable| {
+            executable
+                .rsplit(['/', '\\'])
+                .next()
+                .is_some_and(|name| name.eq_ignore_ascii_case(CHATGPT_CLASSIC_EXECUTABLE))
+        })
+    })
+}
+
+fn manifest_supported_application(package_dir: &Path, manifest: &str) -> Option<(String, PathBuf)> {
+    manifest_application_tags(manifest)
+        .into_iter()
+        .find_map(|tag| {
+            let app_id = xml_attribute_value(tag, "Id").filter(|id| !id.is_empty())?;
+            let executable = xml_attribute_value(tag, "Executable")?;
+            Some((app_id, manifest_executable_path(package_dir, &executable)?))
+        })
 }
 
 /// 启动路径与 AUMID 必须取自同一个桌面 Application，不能误选包内辅助程序。
@@ -1385,13 +1635,7 @@ fn packaged_manifest_application(app_dir: &Path) -> Option<(String, PathBuf)> {
     package_spec_from_path(app_dir)?;
     let package_dir = packaged_package_dir(app_dir)?;
     let manifest = std::fs::read_to_string(package_dir.join("AppxManifest.xml")).ok()?;
-    manifest_application_tags(&manifest)
-        .into_iter()
-        .find_map(|tag| {
-            let app_id = xml_attribute_value(tag, "Id").filter(|id| !id.is_empty())?;
-            let executable = xml_attribute_value(tag, "Executable")?;
-            Some((app_id, manifest_executable_path(package_dir, &executable)?))
-        })
+    manifest_supported_application(package_dir, &manifest)
 }
 
 fn manifest_executable_path(package_dir: &Path, executable: &str) -> Option<PathBuf> {
@@ -1605,8 +1849,17 @@ fn macos_app_plist_value(app_dir: &Path, key: &str) -> Option<String> {
 }
 
 fn plist_string_value(plist: &str, key: &str) -> Option<String> {
-    let (_, after_key) = plist.split_once(&format!("<key>{key}</key>"))?;
-    let (_, after_string_open) = after_key.split_once("<string>")?;
+    let (_, mut rest) = plist.split_once(&format!("<key>{key}</key>"))?;
+    loop {
+        rest = rest.trim_start();
+        if let Some(comment) = rest.strip_prefix("<!--") {
+            let (_, after_comment) = comment.split_once("-->")?;
+            rest = after_comment;
+            continue;
+        }
+        break;
+    }
+    let after_string_open = rest.strip_prefix("<string>")?;
     let (value, _) = after_string_open.split_once("</string>")?;
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1625,7 +1878,7 @@ fn append_user_data_variants(candidates: &mut Vec<PathBuf>, base: &Path) {
     candidates.push(base.join("Codex"));
 }
 
-fn macos_app_candidates(root: &Path) -> Vec<PathBuf> {
+pub fn macos_app_candidates(root: &Path) -> Vec<PathBuf> {
     if root.extension() == Some(OsStr::new("app")) {
         return vec![root.to_path_buf()];
     }
@@ -1794,6 +2047,212 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 #[cfg(test)]
 mod beta_executable_tests {
     use super::*;
+
+    #[test]
+    fn registered_packages_keep_alternatives_in_launch_order() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = |name: &str| {
+            let install_location = temp.path().join(name);
+            std::fs::create_dir_all(install_location.join("app")).unwrap();
+            RegisteredWindowsPackage { full_name: name.to_owned(), install_location }
+        };
+        let desktop = package("OpenAI.ChatGPT-Desktop_1.0.0.0_x64__abc");
+        let recent = package("OpenAI.Codex_5.0.0.0_x64__abc");
+        let older = package("OpenAI.CodexBeta_4.0.0.0_x64__abc");
+        let other = package("Other.Desktop_6.0.0.0_x64__abc");
+        let expected = [&recent, &older, &desktop].map(|p| p.install_location.join("app"));
+        assert_eq!(
+            ordered_appx_dirs(vec![desktop, recent.clone(), other, older, recent]),
+            expected,
+        );
+    }
+
+    #[test]
+    fn chatgpt_classic_package_is_excluded_even_when_registered_alongside_codex() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let classic_pkg = temp
+            .path()
+            .join("OpenAI.ChatGPT-Desktop_1.2026.190.0_x64__2p2nqsd0c76g0");
+        let classic_app = classic_pkg.join("app");
+        std::fs::create_dir_all(&classic_app).unwrap();
+        std::fs::write(classic_app.join("ChatGPT Classic.exe"), "classic").unwrap();
+        std::fs::write(
+            classic_pkg.join("AppxManifest.xml"),
+            concat!(
+                r#"<Package><Properties><DisplayName>ChatGPT Classic</DisplayName></Properties>"#,
+                r#"<Applications><Application Id="ChatGPT" Executable="app\ChatGPT Classic.exe" "#,
+                r#"EntryPoint="Windows.FullTrustApplication"/></Applications></Package>"#,
+            ),
+        )
+        .unwrap();
+
+        let codex_pkg = temp
+            .path()
+            .join("OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0");
+        let codex_app = codex_pkg.join("app");
+        std::fs::create_dir_all(&codex_app).unwrap();
+        std::fs::write(codex_app.join("ChatGPT.exe"), "codex").unwrap();
+        std::fs::write(
+            codex_pkg.join("AppxManifest.xml"),
+            concat!(
+                r#"<Package><Properties><DisplayName>ChatGPT</DisplayName></Properties>"#,
+                r#"<Applications><Application Id="App" Executable="app/ChatGPT.exe" "#,
+                r#"EntryPoint="Windows.FullTrustApplication"/>"#,
+                r#"<Application Id="Skydive" Executable="app/ChatGPT.exe"/></Applications></Package>"#,
+            ),
+        )
+        .unwrap();
+
+        assert!(is_chatgpt_classic_package(&classic_pkg));
+        assert!(is_chatgpt_classic_package(&classic_app));
+        assert!(!is_chatgpt_classic_package(&codex_pkg));
+        assert!(!is_chatgpt_classic_package(&codex_app));
+
+        assert_eq!(normalize_codex_app_path(&classic_pkg), None);
+        assert_eq!(normalize_codex_app_path(&classic_app), None);
+        assert_eq!(
+            normalize_codex_app_path(&classic_app.join("ChatGPT Classic.exe")),
+            None
+        );
+        assert_eq!(derive_packaged_app_user_model_id(&classic_app), None);
+        assert_eq!(
+            packaged_manifest_app_id(&classic_app),
+            None,
+            "ChatGPT Classic manifest must not fall back to its Id"
+        );
+        assert!(describe_codex_app_dir_rejection(&classic_app).contains("ChatGPT Classic"));
+
+        assert_eq!(find_latest_codex_app_dir(temp.path()), Some(codex_app.clone()));
+        let ordered = ordered_appx_dirs(vec![
+            RegisteredWindowsPackage {
+                full_name: "OpenAI.ChatGPT-Desktop_1.2026.190.0_x64__2p2nqsd0c76g0".to_string(),
+                install_location: classic_pkg,
+            },
+            RegisteredWindowsPackage {
+                full_name: "OpenAI.Codex_26.1218.5643.0_x64__2p2nqsd0c76g0".to_string(),
+                install_location: codex_pkg.clone(),
+            },
+        ]);
+        assert_eq!(ordered, vec![codex_pkg]);
+        assert_eq!(
+            build_codex_executable(&ordered[0]),
+            codex_app.join("ChatGPT.exe")
+        );
+        assert_eq!(
+            derive_packaged_app_user_model_id(&ordered[0]).as_deref(),
+            Some("OpenAI.Codex_2p2nqsd0c76g0!App")
+        );
+    }
+
+    #[test]
+    fn chatgpt_classic_without_manifest_is_still_excluded() {
+        let temp = tempfile::tempdir().unwrap();
+        let classic_pkg = temp
+            .path()
+            .join("OpenAI.ChatGPT-Desktop_1.2026.190.0_x64__2p2nqsd0c76g0");
+        let classic_app = classic_pkg.join("app");
+        std::fs::create_dir_all(&classic_app).unwrap();
+        std::fs::write(classic_app.join("ChatGPT Classic.exe"), "classic").unwrap();
+
+        assert!(is_chatgpt_classic_package(&classic_pkg));
+        assert_eq!(normalize_codex_app_path(&classic_pkg), None);
+        assert_eq!(find_latest_codex_app_dir(temp.path()), None);
+        assert_eq!(derive_packaged_app_user_model_id(&classic_app), None);
+    }
+
+    #[test]
+    fn collect_registered_windows_packages_skips_failed_package_path() {
+        let packages = collect_registered_windows_packages(
+            &[
+                "OpenAI.Codex_2p2nqsd0c76g0",
+                "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0",
+            ],
+            |family| match family {
+                "OpenAI.Codex_2p2nqsd0c76g0" => Ok(vec![
+                    "OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0".to_string(),
+                ]),
+                "OpenAI.ChatGPT-Desktop_2p2nqsd0c76g0" => Ok(vec![
+                    "OpenAI.ChatGPT-Desktop_1.2.3.0_x64__2p2nqsd0c76g0".to_string(),
+                ]),
+                _ => Ok(Vec::new()),
+            },
+            |full_name| {
+                if full_name.starts_with("OpenAI.Codex_") {
+                    Err(anyhow::anyhow!("stale package path"))
+                } else {
+                    Ok(PathBuf::from(format!(r"C:\Program Files\WindowsApps\{full_name}")))
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            packages,
+            vec![RegisteredWindowsPackage {
+                full_name: "OpenAI.ChatGPT-Desktop_1.2.3.0_x64__2p2nqsd0c76g0".to_string(),
+                install_location: PathBuf::from(
+                    r"C:\Program Files\WindowsApps\OpenAI.ChatGPT-Desktop_1.2.3.0_x64__2p2nqsd0c76g0"
+                ),
+            }]
+        );
+    }
+
+    #[test]
+    fn windows_standalone_chatgpt_app_dirs_finds_programs_and_program_files_installs() {
+        let temp = tempfile::tempdir().unwrap();
+        let local = temp.path().join("LocalAppData");
+        let pf = temp.path().join("ProgramFiles");
+
+        let make_host = |dir: &Path| {
+            std::fs::create_dir_all(dir.join("resources")).unwrap();
+            std::fs::write(dir.join("ChatGPT.exe"), "app").unwrap();
+            std::fs::write(dir.join("resources").join("app.asar"), "electron").unwrap();
+        };
+
+        let local_programs = local.join("Programs").join("ChatGPT");
+        let pf_chatgpt = pf.join("ChatGPT");
+        let pf_openai = pf.join("OpenAI").join("ChatGPT");
+        let empty_dir = local.join("OpenAI").join("ChatGPT");
+        make_host(&local_programs);
+        make_host(&pf_chatgpt);
+        make_host(&pf_openai);
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        let found = windows_standalone_chatgpt_app_dirs_from(
+            Some(&local),
+            Some(&pf),
+            Some(&pf),
+        );
+        assert_eq!(found, vec![local_programs, pf_chatgpt, pf_openai]);
+    }
+
+    #[test]
+    fn find_macos_codex_apps_finds_named_subdirectory_and_renamed_bundles() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Applications");
+        let write_bundle = |app: &Path, bundle_id: &str| {
+            let contents = app.join("Contents");
+            std::fs::create_dir_all(&contents).unwrap();
+            std::fs::write(
+                contents.join("Info.plist"),
+                format!(
+                    "<plist><dict><key>CFBundleIdentifier</key><string>{bundle_id}</string></dict></plist>"
+                ),
+            )
+            .unwrap();
+        };
+
+        let renamed = root.join("ChatGPT 2.app");
+        let subdir = root.join("Tools").join("ChatGPT Beta.app");
+        let unrelated = root.join("Other.app");
+        write_bundle(&renamed, "com.openai.chat");
+        write_bundle(&subdir, "com.openai.chatgpt");
+        write_bundle(&unrelated, "com.example.other");
+
+        let found = find_macos_codex_apps(&[root]);
+        assert_eq!(found, vec![renamed, subdir]);
+    }
 
     #[test]
     fn manifest_attributes_preserve_quoted_spaces_and_ignore_embedded_attribute_names() {

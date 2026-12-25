@@ -23,7 +23,7 @@ import {
   usableResetCardCount,
 } from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -50,6 +50,7 @@ import {
   providerEnabled,
   providerInput,
   skippedAgents,
+  withUnlistedMaxOutputTokens,
   quotaSupported,
   subscriptionBlockReason,
   maskAccountText,
@@ -74,6 +75,7 @@ import {
 } from "./gateway-model";
 import { AgentIcon, Avatar, KeyCount, MemberStatusLabel, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
 import { AccountQuotaDetails } from "./ProviderQuotaPanel";
+import { modelClientSearch } from "./provider-form-model";
 import { ProviderFormDialog, type ProviderFormState } from "./ProviderFormDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog, keyLimitSummary, priceSummary } from "./ProviderExtrasDialog";
 import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
@@ -122,6 +124,7 @@ export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefi
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
       || refsModel(binding.claudeRoles?.subagent, exclude)
+      || refsModel(binding.claudeAutoModeModel, exclude)
     ));
     const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
     if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
@@ -197,7 +200,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 重置卡的时间只到分钟；缺失时间由调用方分别标注。 */
 function creditTime(value: number | null | undefined, missing: string): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return missing;
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /**
@@ -441,10 +444,28 @@ export function ProvidersView({
     if (form?.mode !== "edit") return;
     if (await run(`edit:${form.entry.id}`, "update_gateway_provider", { id: form.entry.id, input: providerInput(draft) }, t("保存供应商"))) closeForm();
   };
-  const saveFormWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }) => {
+  const saveFormWindows = async (
+    modelWindows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => {
     if (!editingEntry || !formWindows) return;
     const windows = withUnlistedWindows(editingEntry, formWindows, modelWindows);
-    if (await run(`windows:${editingEntry.id}`, "save_gateway_provider_windows", { id: editingEntry.id, windows, fallback, autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact) }, t("保存上下文窗口"))) setFormWindows(null);
+    if (
+      await run(
+        `windows:${editingEntry.id}`,
+        "save_gateway_provider_windows",
+        {
+          id: editingEntry.id,
+          windows,
+          fallback,
+          autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact),
+          maxOutputTokens: withUnlistedMaxOutputTokens(editingEntry, formWindows, maxOutputTokens),
+        },
+        t("保存上下文窗口"),
+      )
+    ) setFormWindows(null);
   };
 
   return (
@@ -456,7 +477,7 @@ export function ProvidersView({
           <input onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商")} value={query} />
         </label>
         {pool.length ? (
-          <button className="gw-primary-button" onClick={openCatalog} type="button">
+          <button className="cx-primary" onClick={openCatalog} type="button">
             <Plus className="h-4 w-4" />
             {t("添加供应商")}
           </button>
@@ -491,11 +512,11 @@ export function ProvidersView({
           )}
           <div className="gw-pool-empty-actions">
             {pendingImports ? (
-              <button className="gw-primary-button" onClick={() => setAdding("import")} type="button">
+              <button className="cx-primary" onClick={() => setAdding("import")} type="button">
                 {tf("从直连模式导入 {0} 个", [pendingImports])}
               </button>
             ) : null}
-            <button className={pendingImports ? "gw-soft-button" : "gw-primary-button"} onClick={openCatalog} type="button">
+            <button className={pendingImports ? "cx-secondary" : "cx-primary"} onClick={openCatalog} type="button">
               <Plus className="h-4 w-4" />
               {t("添加供应商")}
             </button>
@@ -521,7 +542,7 @@ export function ProvidersView({
           busy={busy !== null}
           entry={{ ...editingEntry, models: formWindows }}
           onCancel={() => setFormWindows(null)}
-          onSave={(modelWindows, fallback, autoCompact) => void saveFormWindows(modelWindows, fallback, autoCompact)}
+          onSave={(modelWindows, fallback, autoCompact, _synced, maxOutputTokens) => void saveFormWindows(modelWindows, fallback, autoCompact, maxOutputTokens)}
         />
       ) : null}
     </>
@@ -749,8 +770,8 @@ export function ProviderAdder({
   run: Run;
   notify: Notify;
   onClose: () => void;
-  /** 「import」：引导卡片点进来，直接打开从直连模式导入。 */
-  startWith?: "catalog" | "import";
+  /** 「import」：引导卡片点进来，直接打开从直连模式导入；「paste-auth」：直接打开粘贴/选择 auth.json 导入弹窗。 */
+  startWith?: "catalog" | "import" | "paste-auth";
   /** 不管「添加供应商时自动加入」怎么设都预先勾上的 Agent（从 Claude 页添加时勾上 Claude Desktop）。 */
   includeAgents?: GatewayAgentId[];
   /** 从哪个 Agent 的页面加的：Claude 页传 `claude`，记进供应商，两边的「显示其他 Agent 的供应商」按它筛。 */
@@ -775,7 +796,7 @@ export function ProviderAdder({
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
   const [form, setForm] = useState<FormState | null>(null);
-  const [pasteAuthOpen, setPasteAuthOpen] = useState(false);
+  const [pasteAuthOpen, setPasteAuthOpen] = useState(startWith === "paste-auth");
   const [pasteAuthText, setPasteAuthText] = useState("");
   const [loggingIn, setLoggingIn] = useState(false);
   const { login, dialog } = useAccountLogin(payload, run, notify);
@@ -803,7 +824,7 @@ export function ProviderAdder({
           directOnly={directOnly}
           notify={notify}
           onClose={onClose}
-          onCustom={() => { setCatalogOpen(false); setForm({ mode: "custom" }); }}
+          onCustom={(client) => { setCatalogOpen(false); setForm({ mode: "custom", client }); }}
           onLogin={(kind) => {
             setCatalogOpen(false);
             setLoggingIn(true);
@@ -947,8 +968,14 @@ function PoolRow({
     setReasoningOpen(null);
   };
   const windows = windowSummary(entry);
-  const saveWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }, synced: WindowSyncPick[]) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact }, t("保存上下文窗口")))) return;
+  const saveWindows = async (
+    modelWindows: Record<string, number>,
+    fallback: number | null,
+    autoCompact: { models: Record<string, number>; fallback: number | null },
+    synced: WindowSyncPick[],
+    maxOutputTokens: { models: Record<string, number>; fallback: number | null },
+  ) => {
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
     if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
     setWindowsOpen(null);
   };
@@ -1323,7 +1350,7 @@ function PoolRow({
           busy={busy !== null}
           entry={entry}
           onCancel={() => setWindowsOpen(null)}
-          onSave={(modelWindows, fallback, autoCompact, synced) => void saveWindows(modelWindows, fallback, autoCompact, synced)}
+          onSave={(modelWindows, fallback, autoCompact, synced, maxOutputTokens) => void saveWindows(modelWindows, fallback, autoCompact, synced, maxOutputTokens)}
           syncOnOpen={windowsOpen === "sync"}
           upstreamSync={metaSyncable}
         />
@@ -1461,7 +1488,7 @@ function ProviderCatalog({
   notify: Notify;
   onClose: () => void;
   onPreset: (preset: GatewayPreset) => void;
-  onCustom: () => void;
+  onCustom: (client?: ReturnType<typeof modelClientSearch>) => void;
   onLogin: (kind: AccountKind) => void;
   onPasteAuthJson?: () => void;
   agentPicks: ReactNode;
@@ -1507,13 +1534,16 @@ function ProviderCatalog({
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
-  if (!directOnly && onPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", t("粘贴导入"))) {
+  // 与 ChatGPT 官方订阅一致：Codex 直连模式也保留 auth.json 导入（导入后可直接直连或在「Codex 登录身份」切换）；
+  // Claude Code 直连模式不展示 ChatGPT auth.json（#3936）。
+  const allowPasteAuthJson = Boolean(onPasteAuthJson) && (!directOnly || scope !== "claude");
+  if (allowPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", "json", t("订阅"), t("粘贴导入"))) {
     subscriptions.push({
       key: "login:paste-auth-json",
       name: "ChatGPT auth.json",
       sub: t("粘贴 auth.json / Token"),
       added: false,
-      onClick: onPasteAuthJson,
+      onClick: onPasteAuthJson!,
     });
   }
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
@@ -1538,6 +1568,7 @@ function ProviderCatalog({
 
   // 有搜索词时跨全部分类匹配，不锁死在某个分页里。
   const activeCategory = needle || !allSections.some((section) => section.key === category) ? "all" : category;
+  const client = modelClientSearch(needle);
   const visibleSections = activeCategory === "all" ? allSections : allSections.filter((section) => section.key === activeCategory);
   const scopeLabel = scope === "codex" ? "Codex" : scope === "claude" ? "Claude Code" : scope === "claude-desktop" ? "Claude Desktop" : null;
 
@@ -1563,7 +1594,7 @@ function ProviderCatalog({
             <Search className="h-4 w-4" />
             <input autoFocus data-autofocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
           </label>
-          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
             <Plus className="h-3.5 w-3.5" />
             <span>{t("自定义配置")}</span>
           </button>
@@ -1617,10 +1648,13 @@ function ProviderCatalog({
           ))}
           {visibleSections.length === 0 ? (
             <div className="gw-empty">
-              <p>{t("没有匹配的供应商")}</p>
-              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+              {client ? <>
+                <p>{tf("网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。", [client])}</p>
+                <p>{t("若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。")}</p>
+              </> : <p>{t("没有匹配的供应商")}</p>}
+              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
                 <Plus className="h-3.5 w-3.5" />
-                <span>{t("自定义配置")}</span>
+                <span>{client ? t("接入独立 API") : t("自定义配置")}</span>
               </button>
             </div>
           ) : null}
@@ -1787,7 +1821,7 @@ function ImportDialog({
         </div>
         <footer className="gw-import-foot">
           {agentPicks}
-          <button className="gw-primary-button" disabled={busy !== null || chosen.length === 0} onClick={() => void submit()} type="button">
+          <button className="cx-primary" disabled={busy !== null || chosen.length === 0} onClick={() => void submit()} type="button">
             {busy === "import:batch" ? t("导入中…") : tf("导入 {0} 个", [chosen.length])}
           </button>
         </footer>
@@ -1827,7 +1861,7 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={onCancel} type="button">{t("取消登录")}</button>
+          <button className="cx-secondary" onClick={onCancel} type="button">{t("取消登录")}</button>
         </footer>
       </div>
     </div>,
@@ -1835,8 +1869,8 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
   );
 }
 
-/** 私有接口订阅登录前的弹窗：选登录方式，粘贴凭据时填内容；附带订阅的说明与风险提示。 */
-function PasteAuthJsonDialog({
+/** 通过粘贴或选择本地 JSON 文件导入已有 ChatGPT 订阅凭据（#2757、#1478、#3936）。 */
+export function PasteAuthJsonDialog({
   busy,
   value,
   onChange,
@@ -1850,21 +1884,59 @@ function PasteAuthJsonDialog({
   onSubmit: () => void;
 }) {
   const titleId = useId();
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [fileError, setFileError] = useState("");
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const handleFileChange = async (file: File | undefined) => {
+    if (!file) return;
+    setFileError("");
+    if (file.size > 1024 * 1024) {
+      setFileError(t("文件超过 1 MB，请选择单个 auth.json 凭据文件。"));
+      return;
+    }
+    try {
+      const content = await file.text();
+      onChange(content);
+    } catch (error) {
+      setFileError(tf("读取文件失败：{0}", [String(error)]));
+    }
+  };
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
       <div {...dialogProps} className="gw-modal" style={{ maxWidth: 520 }}>
         <header className="pf-head">
           <div>
             <strong id={titleId}>{t("粘贴 auth.json 导入 ChatGPT 账号")}</strong>
-            <small>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</small>
+            <small>{t("支持标准 auth.json 或顶层含 access_token / refresh_token / id_token / account_id 的 JSON")}</small>
           </div>
-          <button aria-label={t("关闭")} className="pf-icon" onClick={onClose} type="button"><X /></button>
+          <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="pf-body" style={{ display: "grid", gap: 10 }}>
-          <p className="pf-note">
-            {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
-          </p>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+            <p className="pf-note" style={{ margin: 0, flex: "1 1 240px" }}>
+              {t("提示：不要与另一处同时使用同一份 refresh_token 刷新，否则其中一边可能失效。")}
+            </p>
+            <input
+              ref={fileInputRef}
+              accept=".json,application/json"
+              hidden
+              onChange={(event) => {
+                const file = event.currentTarget.files?.[0];
+                event.currentTarget.value = "";
+                void handleFileChange(file);
+              }}
+              type="file"
+            />
+            <button
+              className="cx-secondary"
+              disabled={busy !== null}
+              onClick={() => fileInputRef.current?.click()}
+              type="button"
+            >
+              {t("从文件读取…")}
+            </button>
+          </div>
+          {fileError ? <p className="gw-error" role="alert" style={{ margin: 0 }}>{fileError}</p> : null}
           <textarea
             rows={8}
             className="pf-mono"
@@ -1872,12 +1944,15 @@ function PasteAuthJsonDialog({
             placeholder={'{\n  "auth_mode": "chatgpt",\n  "tokens": {\n    "access_token": "...",\n    "refresh_token": "...",\n    "id_token": "..."\n  }\n}'}
             spellCheck={false}
             value={value}
-            onChange={(event) => onChange(event.currentTarget.value)}
+            onChange={(event) => {
+              if (fileError) setFileError("");
+              onChange(event.currentTarget.value);
+            }}
           />
         </div>
         <footer className="pf-foot">
-          <button className="gw-soft-button" onClick={onClose} type="button">{t("取消")}</button>
-          <button className="gw-primary-button" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+          <button className="cx-secondary" onClick={onClose} type="button">{t("取消")}</button>
+          <button className="cx-primary" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
             {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
           </button>
         </footer>
@@ -1928,8 +2003,8 @@ function SubscriptionLoginDialog({
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={() => void requestClose()} type="button">{t("取消")}</button>
-          <button className="gw-primary-button" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
+          <button className="cx-secondary" onClick={() => void requestClose()} type="button">{t("取消")}</button>
+          <button className="cx-primary" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
         </footer>
       </div>
     </div>,

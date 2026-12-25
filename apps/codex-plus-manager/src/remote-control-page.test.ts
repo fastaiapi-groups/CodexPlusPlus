@@ -34,7 +34,7 @@ test("前端调用的命令名与 Tauri 注册一致，动作与后端分发一�
   const core = await read("../../../crates/codex-plus-core/src/remote_control/mod.rs");
   const lib = await read("../src-tauri/src/lib.rs");
   assert.match(page, /invoke<RemoteControlStatus>\("remote_control_request", \{ action, args \}\)/);
-  assert.match(commands, /pub async fn remote_control_request\(action: String, args: Option<Value>\)/, "带参数的动作从 args 取");
+  assert.match(commands, /pub async fn remote_control_request\(\s*window: tauri::WebviewWindow,\s*action: String,\s*args: Option<Value>,?\s*\)/, "带参数的动作从 args 取并校验主窗口");
   assert.match(commands, /rc::dispatch\(&action, &args\.unwrap_or\(Value::Null\)\)/, "与 Codex 页面共用 core 的分发");
   assert.match(lib, /remote_control_commands::remote_control_request,/);
   assert.match(lib, /remote_control_commands::start_from_saved_state_in_background\(\);/, "管理器启动时按保存的开关拉起");
@@ -162,7 +162,7 @@ test("配对前切换权限只更新当前行和说明，不重建页面或改�
   }
   const buttons = ["view", "message", "full"].map(role => new RoleButton(role));
   const row = { querySelectorAll: () => buttons, querySelector: () => hint };
-  const { click, state } = new Function("Element", "codexPlusUiIsEnglish",
+  const { click, state } = new Function("Element", "codexPlusUiWantsTranslation",
     `${source}\nreturn { click: codexPlusRemoteHandleClick, state: codexPlusRemotePageState };`)(RoleButton, () => false);
   for (const button of buttons) {
     await click({ target: button });
@@ -319,4 +319,15 @@ test("机器人设置的渲染：没配置时只有「配置机器人」；配�
   assert.match(html, /打开远程控制后开始监听任务通知。/);
   assert.match(html, /role="alert">Codex\+\+ 管理器未运行/);
   assert.match(html, /data-codex-remote-action="robotReload">重试</);
+});
+
+test("OpenTunnel 单独确认、标明公开域名和身份保留，二维码按实际通道显示", async () => {
+  const page = await read("./RemoteControlPage.tsx");
+  assert.match(page, /value: "opentunnel", label: t\("OpenTunnel（实验性）"\)/);
+  assert.match(page, /公开的证书透明度日志.*配对设备.*保留本机身份/);
+  assert.match(page, /changeProvider = \(mode === "opentunnel"\) !== openTunnel/);
+  assert.match(page, /run\("enableTunnel", \{ mode: tunnel\?\.mode/);
+  assert.match(page, /link\.kind === "opentunnel" \? "OpenTunnel"/);
+  const web = await read("../../../crates/codex-plus-core/assets/remote-control/index.html");
+  assert.match(web, /opentunnel: "OpenTunnel".*\[me\.connection\]/);
 });

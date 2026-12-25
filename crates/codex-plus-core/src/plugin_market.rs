@@ -605,8 +605,15 @@ fn acquire_lock(home: &Path, name: &str, message: &str) -> anyhow::Result<Instal
         .truncate(false)
         .open(path)
         .context("无法创建插件安装锁")?;
-    file.try_lock_exclusive()
-        .with_context(|| message.to_owned())?;
+    // 刚放开的锁可能还被正在拉起的子进程（git 等）短暂带着，等它换成自己的程序就没了；真有别的窗口占着才报错。
+    let mut attempts = 0;
+    while let Err(error) = file.try_lock_exclusive() {
+        attempts += 1;
+        if attempts >= 15 {
+            return Err(error).with_context(|| message.to_owned());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     Ok(InstallLock { _file: file })
 }
 
@@ -1051,16 +1058,46 @@ async fn run_git(
     Ok(output.stdout)
 }
 
+struct TempWorkDir(Option<PathBuf>);
+
+impl Drop for TempWorkDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// 已下载的临时插件包：离开作用域时自动清理对应的 `downloads/<uuid>` 目录。
+struct DownloadedPackage {
+    work_dir: PathBuf,
+    package_dir: PathBuf,
+}
+
+impl DownloadedPackage {
+    fn package_path(&self) -> &Path {
+        &self.package_dir
+    }
+}
+
+impl Drop for DownloadedPackage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.work_dir);
+    }
+}
+
 async fn download_package(
     home: &Path,
     source: Source,
     index: &PluginIndex,
     plugin: &PluginEntry,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<DownloadedPackage> {
     let downloads = market_root(home).join("downloads");
     ensure_directory(home, &downloads)?;
     let work = downloads.join(uuid::Uuid::new_v4().to_string());
     ensure_directory(home, &work)?;
+    // 下载任一步失败或取消时自动清理本次临时目录。
+    let mut cleanup = TempWorkDir(Some(work.clone()));
     let token = if source.private {
         github_token().await
     } else {
@@ -1148,7 +1185,12 @@ async fn download_package(
         &["checkout", "--quiet", "--detach", &index.revision],
     )
     .await?;
-    Ok(work.join(&plugin.path))
+    let work_dir = cleanup.0.take().unwrap_or(work);
+    let package_dir = work_dir.join(&plugin.path);
+    Ok(DownloadedPackage {
+        work_dir,
+        package_dir,
+    })
 }
 
 fn unsafe_payload_name(name: &str) -> bool {
@@ -1478,7 +1520,7 @@ pub async fn install_plugin(home: &Path, source: &str, id: &str) -> anyhow::Resu
             set_status(&home, source, id, true, "fetching", "正在下载所选插件…")?;
             let downloaded = download_package(&home, source, &index, plugin).await?;
             set_status(&home, source, id, true, "fetching", "正在校验并启用插件…")?;
-            commit_install(&home, source, plugin, Some(&downloaded))?
+            commit_install(&home, source, plugin, Some(downloaded.package_path()))?
         };
         if let Some(legacy) = legacy {
             if let Err(error) = remove_installed(&home, Source::parse("public")?, &legacy) {
@@ -1704,6 +1746,7 @@ fn remove_installed(home: &Path, source: Source, id: &str) -> anyhow::Result<()>
 /// （见 [`crate::chatgpt_compat::plugins`]），这里再并入快照就会列两份。
 fn codex_signed_in(home: &Path) -> bool {
     crate::relay_config::chatgpt_auth_status_from_home(home).authenticated
+        || crate::codex_login_proxy::active_for(home)
 }
 
 /// 已安装包里声明的连接器：`.mcp.json` 的服务名，以及有没有 ChatGPT 托管的 `.app.json`。

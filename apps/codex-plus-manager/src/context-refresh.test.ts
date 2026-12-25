@@ -15,6 +15,7 @@ function runtime() {
   const state = {
     relayMode: "aggregate", profileEnabled: true, hostId: "local", status: "idle", turns: 1, fail: "", unloaded: false, ephemeral: false,
     unloadPolls: 0, unsubscribed: false, nativeWindow: 131072, sentWindows: [] as number[],
+    threadModelProvider: "", targetProvider: "", providerSyncEnabled: false,
     nativeCatalog: ["selected", "other"],
     runtime: { status: "ok", models: {
       selected: { model_context_window: 131072, model_auto_compact_token_limit: 117964 },
@@ -45,11 +46,21 @@ function runtime() {
   const composer = { getBoundingClientRect: () => ({ width: 300 }), querySelectorAll: () => [trigger],
     getAttribute: () => view.placement };
   const events: string[] = [];
-  let now = Date.now();
+  const diagnostics: { event: string; detail: any }[] = [];
+  const startNow = Date.now();
+  let now = startNow;
   const send = async (method: string, params: any, options: any) => {
     calls.push({ method, params, options });
     if (state.fail === method && (method !== "thread/resume" || params.config)) throw new Error("fixture failure");
-    if (method === "thread/read") return { thread: { ephemeral: state.ephemeral, status: { type: state.unloaded ? "notLoaded" : state.status } } };
+    if (method === "thread/read") {
+      return {
+        thread: {
+          ephemeral: state.ephemeral,
+          status: { type: state.unloaded ? "notLoaded" : state.status },
+          ...(state.threadModelProvider ? { modelProvider: state.threadModelProvider } : {}),
+        },
+      };
+    }
     if (method === "model/list") return { data: state.nativeCatalog.map((model) => ({ model })), nextCursor: null };
     if (method === "thread/turns/list") return { data: state.turns ? [{}] : [] };
     if (method === "thread/unsubscribe") {
@@ -88,6 +99,8 @@ function runtime() {
     codexPlusModelPickerNativeLabelKey: (label: string) => label.toLowerCase(),
     codexPlusEmitExtensionEvent: (event: string) => events.push(event),
     codexRemoteSessionActiveProfile: () => state.profileEnabled ? { relayMode: state.relayMode } : null,
+    codexRemoteSessionTargetProvider: () => state.targetProvider,
+    codexPlusBackendSettings: { get providerSyncEnabled() { return state.providerSyncEnabled; } },
     codexModelCatalog: { get runtimeContext() { return state.runtime; } },
     codexPlusModelCollectionSnapshots: new WeakMap(),
     loadCodexModelCatalog: async () => ({ model: "selected", runtimeContext: state.runtime }),
@@ -96,15 +109,15 @@ function runtime() {
     applyCodexRemoteSessionProviderOverride: (_method: string, params: any) => params,
     applyCodexManagedSessionConnection: (_method: string, params: any) => params,
     modelResponseHostId: (params: any, fallback: string) => params?.hostId || fallback,
-    sendCodexPlusDiagnostic() {},
+    sendCodexPlusDiagnostic(event: string, detail: any) { diagnostics.push({ event, detail }); },
   });
   vm.runInContext(reload + helpers
-    + "\nglobalThis.api = { prepare: prepareCodexThreadContextStart, note: noteCodexThreadRuntimeContext, refresh: refreshCodexThreadModelBeforeTurn, session: codexSessionContextService() };", context);
+    + "\nglobalThis.api = { prepare: prepareCodexThreadContextStart, preload: typeof preloadCodexThreadColdContext === 'function' ? preloadCodexThreadColdContext : null, note: noteCodexThreadRuntimeContext, refresh: refreshCodexThreadModelBeforeTurn, session: codexSessionContextService() };", context);
   const api = context.api;
   const client = { hostId: "local" };
   const turn = { threadId: "thread", collaborationMode: { settings: { model: "selected", reasoning_effort: "max" } } };
   const refresh = () => api.refresh(client, send, "turn/start", turn, { clientUserMessageId: "user-message" });
-  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage };
+  return { api, context, calls, state, snapshot, send, client, turn, refresh, view, events, storage, diagnostics, elapsed: () => now - startNow };
 }
 
 describe("runtime context refresh", () => {
@@ -142,7 +155,7 @@ describe("runtime context refresh", () => {
       await env.refresh();
       await env.send("turn/start", env.turn, {});
     };
-    await assert.rejects(submit(), /尚未卸载/);
+    await assert.rejects(submit(), /重启 Codex.*恢复默认/);
     assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
     assert.deepEqual(env.state.sentWindows, []);
     assert.equal(env.api.session.read().override, 400000);
@@ -265,7 +278,7 @@ describe("runtime context refresh", () => {
     assert.equal(env.calls.at(-1)!.params.config.model_context_window, 250000);
     env.state.fail = "thread/read";
     await session.set("thread", "selected", null);
-    await assert.rejects(env.refresh(), /fixture failure/);
+    assert.equal(await env.refresh(), false);
     assert.equal(session.read().override, null);
     env.state.fail = "";
     assert.equal(await env.refresh(), true);
@@ -427,6 +440,16 @@ describe("runtime context refresh", () => {
     assert.equal(await env.refresh(), true);
     env.context.window.__codexPlusObservedContextWindows = new Map([["thread", 65536]]);
     env.state.fail = "thread/resume";
+    // 无手动覆盖时放行发送且不再每轮重复等待；会话自然卸载后重新尝试并修复。
+    assert.equal(await env.refresh(), false);
+    assert.equal(env.state.unsubscribed, false);
+    env.state.fail = "";
+    env.state.unloaded = true;
+    assert.equal(await env.refresh(), true);
+
+    // 有手动覆盖时仍严格报错，并在下次提交立即重试。
+    await env.api.session.set("thread", "selected", 200000);
+    env.state.fail = "thread/resume";
     await assert.rejects(env.refresh(), /fixture failure/);
     env.state.fail = "";
     assert.equal(await env.refresh(), true);
@@ -438,8 +461,13 @@ describe("runtime context refresh", () => {
     env.api.note("thread/start", params, { thread: { id: "thread" } }, "local");
     env.turn.collaborationMode.settings.model = "other";
     env.state.status = "active";
-    await assert.rejects(env.refresh(), /当前回复/);
+    assert.equal(await env.refresh(), false);
     assert.deepEqual(env.calls.map(call => call.method), ["thread/read"]);
+    env.view.label = "Other";
+    await env.api.session.set("thread", "other", 100000);
+    env.calls.length = 0;
+    await assert.rejects(env.refresh(), /当前回复/);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read", "model/list"]);
   });
 
   it("refreshes context after a finished turn leaves a system error status", async () => {
@@ -474,8 +502,15 @@ describe("runtime context refresh", () => {
   it("never unloads busy or fresh threads and releases its lock after errors", async () => {
     const env = runtime();
     env.state.status = "active";
-    await assert.rejects(env.refresh(), /当前回复/);
+    assert.equal(await env.refresh(), false);
     assert.deepEqual(env.calls.map(call => call.method), ["thread/read"]);
+    assert.equal(env.context.window.__codexPlusContextRefreshPending?.size ?? 0, 0);
+    await env.api.session.set("thread", "selected", 250000);
+    env.calls.length = 0;
+    await assert.rejects(env.refresh(), /当前回复/);
+    assert.deepEqual(env.calls.map(call => call.method), ["thread/read", "model/list"]);
+    assert.equal(env.context.window.__codexPlusContextRefreshPending?.size ?? 0, 0);
+    await env.api.session.set("thread", "selected", null);
     env.state.status = "idle";
     env.state.turns = 0;
     env.calls.length = 0;
@@ -503,19 +538,39 @@ describe("runtime context refresh", () => {
 
   it("does not remember failed restores and retries on the next submission", async () => {
     const env = runtime();
+    await env.api.session.set("thread", "selected", 250000);
     env.state.fail = "thread/resume";
     await assert.rejects(env.refresh(), /fixture failure/);
     assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+    assert.equal(env.state.unsubscribed, false);
     env.state.fail = "";
     assert.equal(await env.refresh(), true);
+
+    // 无手动覆盖时失败放行、不记签名，并在自然卸载后重试。
+    const defaultEnv = runtime();
+    defaultEnv.state.fail = "thread/resume";
+    assert.equal(await defaultEnv.refresh(), false);
+    assert.equal(defaultEnv.context.window.__codexPlusThreadContexts.size, 0);
+    assert.equal(defaultEnv.state.unsubscribed, false);
+    defaultEnv.state.fail = "";
+    defaultEnv.state.unloaded = true;
+    assert.equal(await defaultEnv.refresh(), true);
   });
 
   it("propagates native unsubscribe errors before restoring or sending a turn", async () => {
     const env = runtime();
+    await env.api.session.set("thread", "selected", 250000);
     env.state.fail = "thread/unsubscribe";
     await assert.rejects(env.refresh(), /fixture failure/);
     assert.equal(env.calls.some(call => call.method === "thread/resume" && call.params.config), false);
     assert.equal(env.context.window.__codexPlusThreadContexts.size, 0);
+
+    // 无手动覆盖时同样不发送带 config 的 resume、不记签名，但放行发送。
+    const defaultEnv = runtime();
+    defaultEnv.state.fail = "thread/unsubscribe";
+    assert.equal(await defaultEnv.refresh(), false);
+    assert.equal(defaultEnv.calls.some(call => call.method === "thread/resume" && call.params.config), false);
+    assert.equal(defaultEnv.context.window.__codexPlusThreadContexts.size, 0);
   });
 
   it("refreshes a worker's managed catalog when its provider write switch is disabled", async () => {
@@ -677,5 +732,181 @@ describe("runtime context refresh", () => {
     assert.equal(forkParams.config, undefined);
     env.api.note("thread/fork", forkParams, { thread: { id: "side-pred" } }, "local");
     assert.equal(env.context.window.__codexPlusThreadContexts.get("side-pred"), '["native",131072,117964]');
+  });
+
+  it("preloads a cold conversation with context config and zero unload delay without clobbering saved model (#3837)", async () => {
+    const env = runtime();
+    env.state.unloaded = true;
+    env.state.unloadPolls = Infinity;
+    await env.api.session.set("thread", "selected", 400000);
+    env.calls.length = 0;
+
+    assert.equal(typeof env.api.preload, "function", "preloadCodexThreadColdContext must be exported");
+    const preloaded = await env.api.preload({ conversationId: "thread", intent: "open" }, "local", env.send);
+    assert.equal(preloaded, true);
+    assert.deepEqual(env.calls.map((call) => call.method), ["thread/read", "thread/resume"]);
+    const resumeCall = env.calls[1].params;
+    assert.equal(resumeCall.threadId, "thread");
+    assert.equal(resumeCall.excludeTurns, true);
+    assert.equal(Object.hasOwn(resumeCall, "model"), false, "must not overwrite saved rollout model");
+    assert.equal(Object.hasOwn(resumeCall, "modelProvider"), false, "must not overwrite saved rollout provider");
+    assert.equal(resumeCall.config?.model_context_window, 400000);
+    assert.equal(resumeCall.config?.thread_unload_delay_secs, 0);
+    env.calls.length = 0;
+
+    // 预加载登记了上下文签名，首轮发送无需再走 thread/unsubscribe 等待 60 秒卸载。
+    assert.equal(await env.refresh(), null);
+    assert.equal(env.calls.length, 0);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [400000]);
+  });
+
+  it("skips cold preload for warm, mismatched-provider or failing reads (#3837)", async () => {
+    const warm = runtime();
+    warm.state.unloaded = false;
+    assert.equal(typeof warm.api.preload, "function");
+    assert.equal(await warm.api.preload({ conversationId: "thread", intent: "open" }, "local", warm.send), false);
+    assert.deepEqual(warm.calls.map((call) => call.method), ["thread/read"]);
+
+    const mismatch = runtime();
+    mismatch.state.unloaded = true;
+    mismatch.state.providerSyncEnabled = false;
+    mismatch.state.threadModelProvider = "openai";
+    mismatch.state.targetProvider = "custom";
+    assert.equal(await mismatch.api.preload({ conversationId: "thread", intent: "view" }, "local", mismatch.send), false);
+    assert.deepEqual(mismatch.calls.map((call) => call.method), ["thread/read"]);
+
+    const failed = runtime();
+    failed.state.unloaded = true;
+    failed.state.fail = "thread/read";
+    assert.equal(await failed.api.preload({ conversationId: "thread", intent: "open" }, "local", failed.send), false);
+  });
+
+  it("continues sending, restores subscription and avoids repeated waits when default refresh cannot unload (#3915)", async () => {
+    const env = runtime();
+    env.state.nativeWindow = 258400;
+    env.state.runtime.models.selected = { model_context_window: 512000, model_auto_compact_token_limit: 460800 };
+    env.state.unloadPolls = Infinity;
+
+    const first = await env.refresh();
+    assert.equal(first, false, "default context refresh failure must fail-open instead of blocking turn/start");
+    assert.ok(env.elapsed() <= 5000, `default unload wait must be short, got ${env.elapsed()}ms`);
+    assert.equal(env.state.unsubscribed, false, "must re-subscribe after unsubscribe timeout");
+    assert.equal(env.context.window.__codexPlusContextRefreshPending?.size ?? 0, 0, "pending lock must be cleared");
+    const lastCall = env.calls.at(-1);
+    assert.equal(lastCall?.method, "thread/resume");
+    assert.equal(lastCall?.params?.threadId, "thread");
+    assert.equal(lastCall?.params?.excludeTurns, true);
+    assert.equal(lastCall?.params?.config, undefined);
+    assert.ok(env.diagnostics.some((entry) => entry.event === "thread_model_context_refresh_failed"
+      && entry.detail?.continued === true));
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [258400], "must continue sending with the currently loaded config");
+
+    // 同一会话仍在加载中时，下一次发送不能再重复等待卸载。
+    const beforeSecond = env.elapsed();
+    env.calls.length = 0;
+    assert.equal(await env.refresh(), false);
+    assert.equal(env.elapsed(), beforeSecond, "subsequent turns on the same loaded session must not wait again");
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    assert.equal(env.calls.some((call) => call.method === "thread/loaded/list"), false);
+
+    // 会话自然卸载后，再次发送应能冷恢复并用上新配置。
+    env.state.unloaded = true;
+    env.calls.length = 0;
+    assert.equal(await env.refresh(), true);
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [258400, 512000]);
+  });
+
+  it("fails open and restores subscription on mid-refresh errors when no override is set (#3915)", async () => {
+    for (const stage of ["thread/read", "thread/turns/list", "thread/unsubscribe", "thread/loaded/list", "thread/resume"]) {
+      const env = runtime();
+      env.state.fail = stage;
+      assert.equal(await env.refresh(), false, `${stage} failure must not block default send`);
+      assert.equal(env.state.unsubscribed, false, `${stage} failure must not leave client unsubscribed`);
+      assert.equal(env.context.window.__codexPlusContextRefreshPending?.size ?? 0, 0);
+      assert.ok(env.diagnostics.some((entry) => entry.event === "thread_model_context_refresh_failed"
+        && entry.detail?.continued === true), `${stage} must log diagnostic`);
+    }
+
+    const active = runtime();
+    active.state.status = "active";
+    assert.equal(await active.refresh(), false, "active thread without override must fail-open without unloading");
+    assert.equal(active.calls.some((call) => call.method === "thread/unsubscribe"), false);
+  });
+
+  it("restores an unloaded session on the verified provider and connection, never the old one (#3915)", async () => {
+    const env = runtime();
+    env.context.applyCodexManagedSessionConnection = (_method: string, params: any) =>
+      ({ ...params, modelProvider: "managed", config: { ...params.config, model_provider: "managed" } });
+    const restores: any[] = [];
+    // 会话已经卸载，但带新配置的恢复失败：重新订阅会把会话冷加载起来。
+    const send: any = async (method: string, params: any, options: any) => {
+      if (method === "thread/resume" && params.config?.model_context_window) throw new Error("fixture failure");
+      return env.send(method, params, options);
+    };
+    send.restore = async (params: any) => { restores.push(params); env.state.unsubscribed = false; };
+    assert.equal(await env.api.refresh(env.client, send, "turn/start", env.turn, {}), false);
+    assert.equal(restores.length, 1);
+    assert.equal(restores[0].modelProvider, "managed");
+    assert.equal(restores[0].config.model_provider, "managed");
+    assert.equal(restores[0].config.model_context_window, undefined);
+  });
+
+  it("restores subscription and gives an accurate error without blaming other windows when an explicit override cannot unload (#3915)", async () => {
+    const env = runtime();
+    await env.api.session.set("thread", "selected", 400000);
+    env.state.unloadPolls = Infinity;
+
+    let caught: Error | null = null;
+    try {
+      await env.refresh();
+    } catch (error: any) {
+      caught = error;
+    }
+    assert.ok(caught, "explicit override must not be silently ignored");
+    assert.match(caught.message, /重启 Codex.*恢复默认/);
+    assert.doesNotMatch(caught.message, /其他.*窗口/, "must not falsely claim another window is using the session");
+    assert.ok(env.elapsed() <= 10000, `override unload wait must fail quickly, got ${env.elapsed()}ms`);
+    assert.equal(env.state.unsubscribed, false, "must restore subscription before rejecting");
+    assert.equal(env.context.window.__codexPlusContextRefreshPending?.size ?? 0, 0, "pending lock must be cleared");
+    assert.equal(env.api.session.read().override, 400000, "override must remain saved for retry or reset");
+
+    // 改回默认后应可立即放行发送，不卡死。
+    await env.api.session.set("thread", "selected", null);
+    env.calls.length = 0;
+    assert.equal(await env.refresh(), false);
+    assert.equal(env.state.unsubscribed, false);
+    await env.send("turn/start", env.turn, {});
+    assert.deepEqual(env.state.sentWindows, [131072]);
+  });
+
+  it("avoids repeating unload waits when switching to other models on an unload-blocked session", async () => {
+    const env = runtime();
+    env.state.unloadPolls = Infinity;
+
+    // 首次切换/发送遇到卸载超时：短等待（<=1500ms）后放行并记下线程级卸载占用标记。
+    assert.equal(await env.refresh(), false);
+    const firstElapsed = env.elapsed();
+    assert.ok(firstElapsed <= 1500, `default unload timeout should stay bounded <=1500ms, got ${firstElapsed}ms`);
+
+    // 同一已加载会话继续切换到另一个不同窗口的模型：直接跳过卸载等待，0ms 放行。
+    env.calls.length = 0;
+    const otherTurn = { threadId: "thread", collaborationMode: { settings: { model: "other", reasoning_effort: "high" } } };
+    const beforeSwitch = env.elapsed();
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", otherTurn, {}), false);
+    assert.equal(env.elapsed(), beforeSwitch, "switching to another model on an unload-blocked session must not wait again");
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    assert.equal(env.calls.some((call) => call.method === "thread/loaded/list"), false);
+
+    // 会话自然卸载后，立即冷恢复并用上目标模型窗口。
+    env.state.unloaded = true;
+    env.calls.length = 0;
+    assert.equal(await env.api.refresh(env.client, env.send, "turn/start", otherTurn, {}), true);
+    assert.equal(env.calls.some((call) => call.method === "thread/unsubscribe"), false);
+    await env.send("turn/start", otherTurn, {});
+    assert.deepEqual(env.state.sentWindows, [65536]);
   });
 });

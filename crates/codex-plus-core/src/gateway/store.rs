@@ -123,6 +123,13 @@ pub struct GatewayProvider {
     /// 没单独写窗口的模型用的窗口；都不填就交给模型自带的资料。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
+    /// 按模型的最大输出 tokens：键是上游模型名（不带供应商前缀）。
+    /// 写进 Agent 模型目录，并在请求转发到上游时生效；不填时沿用原有默认行为。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_max_output_tokens: BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的最大输出 tokens；都不填时沿用原有默认行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
     /// 自动压缩阈值（#3100）：窗口的百分比，与窗口并列按模型填。都不填时不写压缩上限，
     /// Codex 按自己的默认压缩，行为与没有这项设置时完全一样；旧文件读进来是空的。
     #[serde(default, skip_serializing_if = "ProviderAutoCompact::is_empty")]
@@ -313,6 +320,24 @@ impl ProviderAutoCompact {
     }
 }
 
+/// 供应商按模型 + 默认值的最大输出 tokens（用于窗口弹窗保存接口，与 `ProviderAutoCompact` 对称）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderMaxOutputTokens {
+    /// 按模型的最大输出 tokens：键是上游模型名（不带供应商前缀）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub models: BTreeMap<String, u64>,
+    /// 没单独写最大输出的模型用的默认值；不填时沿用原有默认行为。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<u64>,
+}
+
+impl ProviderMaxOutputTokens {
+    pub fn is_empty(&self) -> bool {
+        self.models.is_empty() && self.fallback.is_none()
+    }
+}
+
 /// 从上游同步写入的模型资料记录（#2807），键是小写、去掉 `[1M]` 后缀的模型名。
 /// 只用来区分「同步来的」和「用户手动设的」，不参与路由和 Agent 配置。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,6 +403,8 @@ impl GatewayProvider {
             model_prices: BTreeMap::new(),
             model_windows: BTreeMap::new(),
             context_window: None,
+            model_max_output_tokens: BTreeMap::new(),
+            max_output_tokens: None,
             auto_compact: ProviderAutoCompact::default(),
             proxy: String::new(),
             key_rpm: None,
@@ -452,6 +479,28 @@ impl GatewayProvider {
             .filter(|window| *window > 0)
     }
 
+    /// 某个上游模型的最大输出 tokens：按模型单独写的优先（忽略大小写和 `[1M]` 后缀），
+    /// 其次是这家的默认值，再其次兼容直连/导入 Anthropic 的 `relay.anthropic_max_tokens`（非 0 时）；
+    /// 都没有返回 None（沿用原有默认行为）。
+    pub fn max_output_tokens_for(&self, model: &str) -> Option<u64> {
+        let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
+        let slug = slug.trim();
+        self.model_max_output_tokens
+            .iter()
+            .find(|(name, _)| {
+                crate::model_suffix::parse_model_suffix(name.trim())
+                    .0
+                    .trim()
+                    .eq_ignore_ascii_case(slug)
+            })
+            .map(|(_, limit)| *limit)
+            .or(self.max_output_tokens)
+            .or_else(|| {
+                (self.relay.anthropic_max_tokens > 0).then_some(self.relay.anthropic_max_tokens)
+            })
+            .filter(|limit| *limit > 0)
+    }
+
     /// 某个上游模型的自动压缩百分比：单独写的优先（忽略大小写和 `[1M]` 后缀），其次是这家的默认值；
     /// 都没有（或值不合法）返回 None，交给 Codex 默认。
     pub fn auto_compact_for(&self, model: &str) -> Option<f64> {
@@ -492,6 +541,9 @@ impl GatewayProvider {
         if self.context_window.is_none() {
             self.context_window =
                 crate::model_suffix::parse_window_token(&self.relay.context_window);
+        }
+        if self.max_output_tokens.is_none() && self.relay.anthropic_max_tokens > 0 {
+            self.max_output_tokens = Some(self.relay.anthropic_max_tokens);
         }
         self.relay.model_windows.clear();
         self.relay.context_window.clear();
@@ -640,6 +692,8 @@ pub enum GroupSticky {
     Cache,
     /// 整个会话固定：会话里一直先试上次回答的成员，除非它答不了。
     Session,
+    /// 按原到期时间恢复未过期的会话，临时顶替不续期。仅显式启用时写入。
+    SessionPersistent,
     /// 不固定：每个请求按模式重新排。
     Off,
 }
@@ -703,7 +757,7 @@ impl GatewayGroup {
     }
 }
 
-/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序与权重。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -720,6 +774,9 @@ pub struct AutoGroupSettings {
     pub pick: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_order: Vec<String>,
+    /// 各成员（键为供应商 id）的自定义权重；未记录或为 1 时使用默认权重 1。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_weights: BTreeMap<String, u32>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -798,7 +855,7 @@ impl DefaultModelSelection {
     }
 }
 
-/// 两个记忆阶段各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
+/// 记忆阶段和 Claude 本机分类器各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MemoryTarget {
@@ -819,6 +876,9 @@ pub enum MemoryTarget {
 pub struct AgentBinding {
     #[serde(default)]
     pub enabled: bool,
+    /// 自动模型只在官方订阅之间优先使用 5h 最早重置的账号。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subscription_reset_priority: bool,
     /// 主模型：写进 Agent 配置的默认模型，也是未知模型的改写目标。
     /// 为空时用池里第一个供应商的默认模型。
     #[serde(default)]
@@ -879,6 +939,14 @@ pub struct AgentBinding {
     /// 非 claude-* 模型名时 Claude Code 默认不发 effort，打开后强制启用。
     #[serde(default)]
     pub claude_enable_effort: bool,
+    /// 将当前绑定实际暴露的模型追加到 Claude Code 的 /model 菜单。
+    #[serde(default)]
+    pub claude_model_picker: bool,
+    /// Claude Code 本机分类器的可选目标。独立于 Codex 审批模型，不代替上游返回安全判定。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_auto_mode_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_auto_mode_target: Option<MemoryTarget>,
     /// 这个 Agent 不使用的池内供应商（「挑选」里取消勾选的）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_exclude: Vec<String>,
@@ -899,6 +967,7 @@ impl Default for AgentBinding {
     fn default() -> Self {
         Self {
             enabled: false,
+            subscription_reset_priority: false,
             model: String::new(),
             default_model_selection: None,
             model_selections: Vec::new(),
@@ -916,6 +985,9 @@ impl Default for AgentBinding {
             memory_consolidation_target: None,
             context_window: None,
             claude_enable_effort: false,
+            claude_model_picker: false,
+            claude_auto_mode_model: String::new(),
+            claude_auto_mode_target: None,
             pool_exclude: Vec::new(),
             auto_join_providers: true,
             token: String::new(),
@@ -1668,6 +1740,16 @@ impl GatewayStore {
         Ok(settings)
     }
 
+    /// 只修改 Codex 的自动组排序偏好，不改变接入状态或共享池的持久顺序。
+    pub fn set_subscription_reset_priority(&self, enabled: bool) -> anyhow::Result<()> {
+        self.update(|gateway| {
+            let codex = gateway.bindings.entry(ToolId::Codex.as_str().to_string()).or_default();
+            codex.subscription_reset_priority = enabled;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
         let _guard = self.lock();
         let res = write_store(&self.path, settings);
@@ -1930,6 +2012,8 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     if !existed {
         set_private(path)?;
     }
+    // 只维护已经启用过的绑定库，写配置成功后再清除失效成员。清理错误不能阻断设置保存。
+    super::route::sticky_store::prune(path, &settings);
     Ok(())
 }
 
@@ -2039,14 +2123,14 @@ where
 }
 
 #[cfg(unix)]
-fn set_private(path: &Path) -> anyhow::Result<()> {
+pub(super) fn set_private(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("无法设置权限 {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn set_private(_path: &Path) -> anyhow::Result<()> {
+pub(super) fn set_private(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -2193,6 +2277,30 @@ mod tests {
     }
 
     #[test]
+    fn subscription_reset_priority_round_trips_only_on_codex_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut settings = GatewaySettings::default();
+        let codex = settings.bindings.entry("codex".into()).or_default();
+        codex.model = "reset-model".into();
+        codex.pool_exclude.push("excluded".into());
+        settings.bindings.entry("claude".into()).or_default().enabled = true;
+        store.save(&settings).unwrap();
+        assert!(!store.load().unwrap().bindings["codex"].subscription_reset_priority);
+        for enabled in [true, false] {
+            store.set_subscription_reset_priority(enabled).unwrap();
+            let loaded = store.load().unwrap();
+            settings.bindings.get_mut("codex").unwrap().subscription_reset_priority = enabled;
+            assert_eq!(loaded.bindings, settings.bindings);
+            let payload = serde_json::to_value(&loaded).unwrap();
+            assert_eq!(
+                payload.pointer("/bindings/codex/subscriptionResetPriority").and_then(Value::as_bool),
+                enabled.then_some(true),
+            );
+        }
+    }
+
+    #[test]
     fn declared_models_strip_window_suffix_and_dedupe() {
         let binding = AgentBinding {
             model: "deepseek-v4-pro[1M]".to_string(),
@@ -2233,6 +2341,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,

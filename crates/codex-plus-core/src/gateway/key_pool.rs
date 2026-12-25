@@ -2,8 +2,8 @@
 //!
 //! 一个供应商配了多个 Key（`RelayProfile.api_keys`）时，网关把每个 Key 展开成一个候选：
 //! 某个 Key 被限流（429）或额度耗尽就冷却它、换下一个；Key 失效（401）停用到 Key 本身被改掉；
-//! 限流（429）只冷却这个 Key 上被限流的那个上游模型，同一个 Key 的其它模型照常可用（#3229）；
-//! 上游连续 5xx 时熔断整个供应商一小段时间。用户还可以按供应商给每个 Key 设 RPM / 并发上限
+//! 429、额度耗尽和连续 5xx 按实际 Key、模型和请求用途隔离（#3229、#3871）。
+//! 自动审批改发同名模型时也独立计数。用户还可以按供应商给每个 Key 设 RPM / 并发上限
 //! （主动限速，见文件后半部分），满了的 Key 先跳过、都满了排队，不等 429 再冷却。
 //!
 //! 状态只放内存：网关跑在 Codex++ 管理器进程里，重启后从头探测即可，不值得落盘。
@@ -25,8 +25,12 @@ use crate::settings::RelayProfile;
 /// 而 Codex 自己的重试几秒内就用完了，比直连还糟。偶发的 429 多半几秒就恢复，先短冷却、连续再翻倍。
 const RATE_LIMIT_BASE_COOLDOWN: Duration = Duration::from_secs(5);
 const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// 上游 `Retry-After` / `retry-after-ms` 对普通限流冷却的硬上限（1 小时），防止异常大值永久锁死 Key。
+const RATE_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 /// 额度耗尽且上游没说何时恢复时的冷却时长。
-const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+pub(crate) const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+/// 额度耗尽恢复时间的硬上限（31 天），防止恶意或异常超大 `resets_in_seconds` / `Retry-After` 永久锁死 Key。
+const QUOTA_MAX_COOLDOWN: Duration = Duration::from_secs(31 * 24 * 60 * 60);
 /// 官方登录的 401：凭据由 Codex 的登录维护、指纹不会变，不能永久停用，冷却一会儿再试。
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 /// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
@@ -40,12 +44,21 @@ const STICKY_LIMIT: usize = 4096;
 pub const PRIMARY_KEY_ID: &str = "primary";
 pub const OFFICIAL_KEY_ID: &str = "official";
 
+/// 请求用途在模型改写前确定，跟随实际候选直到 HTTP / WS 结束。鉴权、RPM 和并发仍约束物理凭据。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RequestPurpose {
+    #[default]
+    General,
+    AutoReview,
+}
+
 /// 一个候选 Key 的身份。`fingerprint` 是 Key 原文的哈希，Key 被用户改掉后旧的停用状态自动失效。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyRef {
     pub relay_id: String,
     pub key_id: String,
     pub fingerprint: u64,
+    pub purpose: RequestPurpose,
 }
 
 /// 展开后的一个 Key 候选：`relay.api_key` 已换成这个 Key。
@@ -100,6 +113,27 @@ pub(crate) fn is_encrypted_agent_owner_conflict(status: u16, body: &[u8]) -> boo
         || text.contains("encrypted agent items have conflicting compatible owners")
 }
 
+/// 明确指向额度 / 订阅配额耗尽的错误关键词（输入须已转小写）。
+const QUOTA_HINTS: &[&str] = &[
+    "insufficient_quota",
+    "usage_limit_reached",
+    "usage_limit_exceeded",
+    "subscription_sharing_usage_limit_exceeded",
+    "usage limit has been reached",
+    "exceeded your current quota",
+    "quota exceeded",
+    "quota_exceeded",
+    "billing_hard_limit",
+    "insufficient balance",
+    "insufficient_balance",
+    "credit balance is too low",
+];
+
+/// 判断已转小写的错误文本是否明确属于额度 / 订阅配额耗尽（不含普通 5xx / 网关故障）。
+pub(crate) fn has_quota_hint(text_lower: &str) -> bool {
+    QUOTA_HINTS.iter().any(|hint| text_lower.contains(hint))
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
@@ -107,29 +141,25 @@ pub fn classify_failure(
     body: &[u8],
 ) -> FailureClass {
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
-    let quota_hint = [
-        "insufficient_quota",
-        "usage_limit_reached",
-        "subscription_sharing_usage_limit_exceeded",
-        "exceeded your current quota",
-        "quota exceeded",
-        "quota_exceeded",
-        "billing_hard_limit",
-        "insufficient balance",
-        "insufficient_balance",
-        "credit balance is too low",
-    ]
-    .iter()
-    .any(|hint| text.contains(hint));
+    let quota_hint = has_quota_hint(&text);
     match status {
         402 => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
+            reset_after: reset_after_from_body(&text)
+                .or_else(|| retry_after(headers))
+                .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
+        429 if crate::gateway::opencode::is_zen_free_client_restriction(status, body) => {
+            FailureClass::ClientError
+        }
         429 if quota_hint => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
+            reset_after: reset_after_from_body(&text)
+                .or_else(|| retry_after(headers))
+                .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
         429 => FailureClass::RateLimited {
-            retry_after: retry_after(headers).or_else(|| rate_limit_reset(headers)),
+            retry_after: retry_after(headers)
+                .map(|wait| wait.min(RATE_LIMIT_RETRY_AFTER_MAX))
+                .or_else(|| rate_limit_reset(headers)),
         },
         401 => FailureClass::AuthInvalid,
         403 if text.contains("invalid_api_key")
@@ -139,9 +169,9 @@ pub fn classify_failure(
             FailureClass::AuthInvalid
         }
         403 if quota_hint => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text),
+            reset_after: reset_after_from_body(&text).map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
-        400 | 413 | 422 => FailureClass::ClientError,
+        400 | 410 | 413 | 422 => FailureClass::ClientError,
         409 if text.contains("encrypted_agent_recovery_owner_conflict")
             || text.contains("encrypted agent items have conflicting compatible owners") =>
         {
@@ -160,9 +190,11 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Durati
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
     {
-        return Some(Duration::from_millis(ms as u64));
+        let max_ms = QUOTA_MAX_COOLDOWN.as_millis() as f64;
+        return Some(Duration::from_millis(ms.min(max_ms) as u64));
     }
     crate::protocol_proxy::exec_retry_after_duration(headers, SystemTime::now())
+        .map(|wait| wait.min(QUOTA_MAX_COOLDOWN))
 }
 
 /// OpenAI 风格的限流重置头（#2802）：`x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens`
@@ -222,7 +254,7 @@ fn parse_reset_value(value: &str) -> Option<Duration> {
         } else {
             number
         };
-        return Some(Duration::from_secs_f64(seconds));
+        return Duration::try_from_secs_f64(seconds).ok();
     }
     let mut total = 0.0_f64;
     let mut rest = value;
@@ -251,97 +283,139 @@ fn parse_reset_value(value: &str) -> Option<Duration> {
         total += amount * unit;
         matched = true;
     }
-    (matched && total.is_finite()).then(|| Duration::from_secs_f64(total))
+    if !matched {
+        return None;
+    }
+    Duration::try_from_secs_f64(total).ok()
 }
 
-/// ChatGPT 订阅额度耗尽时错误体里带 `resets_in_seconds`。
+/// 只取完整 JSON 键名冒号后紧邻的数字（兼容值带引号写法），不跨字段向后搜数字。
+/// 中转常把上游错误整段塞进字符串，引号会带一层或多层反斜杠，这里一并认；
+/// 同名键出现多次时取第一个有数字的。
+fn field_number_digits<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let unquote = |rest: &'a str| rest.trim_start_matches('\\').strip_prefix('"');
+    text.match_indices(key).find_map(|(index, _)| {
+        if !text[..index].ends_with('"') {
+            return None;
+        }
+        let rest = unquote(&text[index + key.len()..])?.trim_start();
+        let rest = rest.strip_prefix(':')?.trim_start();
+        let rest = unquote(rest).unwrap_or(rest);
+        let len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        (len > 0).then(|| &rest[..len])
+    })
+}
+
+/// ChatGPT 订阅额度耗尽时错误体里带 `resets_in_seconds`（或 Unix 秒时间戳 `resets_at`）。
 fn reset_after_from_body(text: &str) -> Option<Duration> {
-    let index = text.find("resets_in_seconds")?;
-    let digits: String = text[index + "resets_in_seconds".len()..]
-        .chars()
-        .skip_while(|ch| !ch.is_ascii_digit())
-        .take_while(char::is_ascii_digit)
-        .collect();
-    digits.parse::<u64>().ok().map(Duration::from_secs)
+    if let Some(secs) = field_number_digits(text, "resets_in_seconds")
+        .and_then(|digits| digits.parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+    {
+        return Some(Duration::from_secs(secs));
+    }
+    let digits = field_number_digits(text, "resets_at")?;
+    if digits.len() < 10 {
+        return None;
+    }
+    parse_reset_value(digits).filter(|dur| !dur.is_zero())
 }
 
 #[derive(Debug, Clone, Default)]
 struct KeyHealth {
-    /// 整个 Key 的冷却：额度耗尽、官方登录 401，以及不知道上游模型时的 429。
-    cooldown_until: Option<Instant>,
-    quota_cooldown_started_at: Option<Instant>,
-    /// 停用时 Key 的指纹；指纹变化（用户改了 Key）即解除。
+    /// 身份失效影响整个凭据，不能换个模型绕开。
+    auth_cooldown_until: Option<Instant>,
     disabled_fingerprint: Option<u64>,
-    /// 不知道上游模型时连续 429 的次数（按模型的计数在 `models` 里）。
-    consecutive_rate_limits: u32,
-    /// 按上游模型记的 429 冷却（#3229）：限流多半是「这个 Key 的这个模型」超限，
-    /// 不该连带同一个 Key 的其它模型一起被网关本地拦下。随 Key 的记录一起被重置 / 遗忘。
-    models: HashMap<String, ModelCooldown>,
+    models: HashMap<(RequestPurpose, String), ModelHealth>,
     last_failure: Option<String>,
     last_failure_at_ms: Option<u64>,
 }
 
-/// 一个 Key 上某个上游模型的 429 冷却。
 #[derive(Debug, Clone, Default)]
-struct ModelCooldown {
-    cooldown_until: Option<Instant>,
+struct ModelHealth {
+    rate_limit_until: Option<Instant>,
+    rate_limit_source: Option<(Instant, u64)>,
     consecutive_rate_limits: u32,
+    /// (判定时间, 恢复时间, 从哪个墙钟毫秒起可由额度刷新提前解除)。
+    /// 上游给了重置时间就等到那时（可能是单个模型的限额，总额度看不出来）；没给才从判定时起算。
+    quota: Option<(Instant, Instant, u64)>,
+    consecutive_errors: u32,
+    open_until: Option<Instant>,
+}
+
+impl ModelHealth {
+    fn cooldown_until(&self) -> Option<Instant> {
+        self.rate_limit_until.max(self.quota.map(|(_, until, _)| until))
+    }
 }
 
 impl KeyHealth {
-    /// 用 `upstream_model` 请求这个 Key 还要冷却多久：整个 Key 的冷却与这个模型自己的冷却取较晚的。
-    /// `upstream_model` 为空时只看整个 Key 的冷却。
-    fn cooling_for(&self, upstream_model: &str, now: Instant) -> Option<Duration> {
-        let model = model_key(upstream_model);
-        let model_until = (!model.is_empty())
-            .then(|| self.models.get(&model))
-            .flatten()
-            .and_then(|entry| entry.cooldown_until);
-        [self.cooldown_until, model_until]
-            .into_iter()
-            .flatten()
+    fn matching(&self, purpose: RequestPurpose, model: &str) -> impl Iterator<Item = &ModelHealth> {
+        let model = model.trim();
+        self.models.get(&(purpose, model.to_owned())).into_iter().chain(
+            (!model.is_empty()).then(|| self.models.get(&(purpose, String::new()))).flatten(),
+        )
+    }
+
+    fn cooling_for(&self, purpose: RequestPurpose, model: &str, now: Instant) -> Option<Duration> {
+        self.matching(purpose, model)
+            .filter_map(ModelHealth::cooldown_until)
+            .chain(self.auth_cooldown_until)
             .filter(|until| *until > now)
             .max()
             .map(|until| until - now)
     }
 
-    /// 界面展示用：整个 Key 或任一模型还在冷却时，最晚多久后全部恢复。
+    fn breaker_for(&self, purpose: RequestPurpose, model: &str, now: Instant) -> Option<Duration> {
+        self.matching(purpose, model)
+            .filter_map(|entry| entry.open_until)
+            .filter(|until| *until > now)
+            .max()
+            .map(|until| until - now)
+    }
+
     fn longest_cooling(&self, now: Instant) -> Option<Duration> {
-        self.models
-            .values()
-            .filter_map(|entry| entry.cooldown_until)
-            .chain(self.cooldown_until)
+        self.models.values()
+            .filter_map(ModelHealth::cooldown_until)
+            .chain(self.auth_cooldown_until)
             .filter(|until| *until > now)
             .max()
             .map(|until| until - now)
     }
+
+    fn for_failure(&mut self, purpose: RequestPurpose, model: &str, now: Instant) -> &mut ModelHealth {
+        // 原样转发允许任意模型名。优先丢弃过期项，避免历史失败无限增长。
+        const MAX_CHANNELS: usize = 512;
+        let channel = (purpose, model.trim().to_string());
+        if self.models.len() >= MAX_CHANNELS && !self.models.contains_key(&channel) {
+            self.models.retain(|_, state| state.cooldown_until().max(state.open_until).is_some_and(|t| t > now));
+            if self.models.len() >= MAX_CHANNELS
+                && let Some(oldest) = self.models.iter()
+                    .min_by_key(|(_, state)| state.cooldown_until().max(state.open_until))
+                    .map(|(key, _)| key.clone())
+            {
+                self.models.remove(&oldest);
+            }
+        }
+        self.models.entry(channel).or_default()
+    }
 }
 
-/// 冷却表里模型的键：去掉首尾空白。
-fn model_key(upstream_model: &str) -> String {
-    upstream_model.trim().to_string()
-}
-
-/// 429 冷却多久：上游明确给了 Retry-After 就照办；没给时按连续次数指数退避，上限 10 分钟。
+/// 429 冷却多久：上游明确给了 Retry-After 就照办（按硬上限封顶）；没给时按连续次数指数退避，上限 10 分钟。
 fn rate_limit_backoff(retry_after: Option<Duration>, consecutive: u32) -> Duration {
-    retry_after.unwrap_or_else(|| {
-        let exponent = consecutive.saturating_sub(1).min(10);
-        RATE_LIMIT_BASE_COOLDOWN
-            .saturating_mul(1 << exponent)
-            .min(RATE_LIMIT_MAX_COOLDOWN)
-    })
-}
-
-#[derive(Debug, Clone, Default)]
-struct ProviderHealth {
-    consecutive_errors: u32,
-    open_until: Option<Instant>,
+    retry_after
+        .map(|wait| wait.min(RATE_LIMIT_RETRY_AFTER_MAX))
+        .unwrap_or_else(|| {
+            let exponent = consecutive.saturating_sub(1).min(10);
+            RATE_LIMIT_BASE_COOLDOWN
+                .saturating_mul(1 << exponent)
+                .min(RATE_LIMIT_MAX_COOLDOWN)
+        })
 }
 
 #[derive(Default)]
 struct PoolState {
     keys: HashMap<(String, String), KeyHealth>,
-    providers: HashMap<String, ProviderHealth>,
     /// (relay_id, 会话) → key_id
     sticky: HashMap<(String, String), String>,
     round_robin: HashMap<String, usize>,
@@ -407,6 +481,7 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
             key: KeyRef {
                 relay_id: relay.id.clone(),
                 key_id: account_key_id(relay, OFFICIAL_KEY_ID),
+                purpose: Default::default(),
                 fingerprint: 0,
             },
             relay: relay.clone(),
@@ -417,6 +492,7 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
             key: KeyRef {
                 relay_id: relay.id.clone(),
                 key_id: relay.account_id.clone(),
+                purpose: Default::default(),
                 fingerprint: primary_fingerprint(relay),
             },
             relay: relay.clone(),
@@ -432,6 +508,7 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
             key: KeyRef {
                 relay_id: relay.id.clone(),
                 key_id: PRIMARY_KEY_ID.to_string(),
+                purpose: Default::default(),
                 fingerprint: primary_fingerprint(relay),
             },
             relay: relay.clone(),
@@ -455,6 +532,7 @@ pub fn expand_keys(relay: &RelayProfile) -> Vec<KeyCandidate> {
                 key: KeyRef {
                     relay_id: relay.id.clone(),
                     key_id: entry.id.clone(),
+                    purpose: Default::default(),
                     fingerprint: fingerprint(&entry.api_key),
                 },
                 relay,
@@ -489,11 +567,14 @@ pub fn order_keys_with(
 
 /// 供应商是否正处于熔断中（只读，诊断与测试用）。
 pub fn breaker_open(relay_id: &str, now: Instant) -> bool {
-    lock()
-        .providers
-        .get(relay_id)
-        .and_then(|provider| provider.open_until)
-        .is_some_and(|open_until| open_until > now)
+    lock().keys.iter().any(|((id, _), health)| {
+        id == relay_id && health.models.values().any(|model| model.open_until.is_some_and(|t| t > now))
+    })
+}
+
+pub(super) fn breaker_open_for(key: &KeyRef, model: &str, now: Instant) -> bool {
+    lock().keys.get(&(key.relay_id.clone(), key.key_id.clone()))
+        .is_some_and(|health| health.breaker_for(key.purpose, model, now).is_some())
 }
 
 /// 暂时不可用的 Key 为什么不可用。
@@ -563,6 +644,22 @@ pub fn order_credentials(
     now: Instant,
     advance: bool,
 ) -> KeyOrder {
+    order_credentials_for(
+        relay, upstream_model, credentials, global, conversation, now, advance, RequestPurpose::General,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn order_credentials_for(
+    relay: &RelayProfile,
+    upstream_model: &str,
+    credentials: &ProviderCredentials,
+    global: KeyRotationMode,
+    conversation: Option<&str>,
+    now: Instant,
+    advance: bool,
+    purpose: RequestPurpose,
+) -> KeyOrder {
     let rotation = credentials.rotation_or(global);
     let mut all = expand_keys(relay);
     credentials.sort_by_order(&mut all, |candidate| candidate.key.key_id.as_str());
@@ -581,16 +678,11 @@ pub fn order_credentials(
         })
         .collect::<Vec<_>>();
     let mut state = lock();
-    let breaker = state
-        .providers
-        .get(&relay.id)
-        .and_then(|provider| provider.open_until)
-        .filter(|open_until| *open_until > now)
-        .map(|open_until| open_until - now);
     let mut available = Vec::new();
     let mut waiting = Vec::new();
-    let mut soonest: Option<Duration> = breaker;
-    for candidate in all {
+    let mut soonest: Option<Duration> = None;
+    for mut candidate in all {
+        candidate.key.purpose = purpose;
         let health = state
             .keys
             .get(&(candidate.key.relay_id.clone(), candidate.key.key_id.clone()));
@@ -598,25 +690,17 @@ pub fn order_credentials(
             if health.disabled_fingerprint == Some(candidate.key.fingerprint) {
                 continue;
             }
-            if let Some(remaining) = health.cooling_for(upstream_model, now) {
-                if breaker.is_none() {
-                    soonest = Some(soonest.map_or(remaining, |current| current.min(remaining)));
-                }
+            let cooling = health.cooling_for(purpose, upstream_model, now);
+            let breaker = health.breaker_for(purpose, upstream_model, now);
+            if let Some(remaining) = cooling.or(breaker) {
+                soonest = Some(soonest.map_or(remaining, |current| current.min(remaining)));
                 waiting.push(WaitingKey {
                     candidate,
                     remaining,
-                    reason: WaitReason::Cooling,
+                    reason: if cooling.is_some() { WaitReason::Cooling } else { WaitReason::Breaker },
                 });
                 continue;
             }
-        }
-        if let Some(remaining) = breaker {
-            waiting.push(WaitingKey {
-                candidate,
-                remaining,
-                reason: WaitReason::Breaker,
-            });
-            continue;
         }
         available.push(candidate);
     }
@@ -710,7 +794,44 @@ pub fn cooling_remaining(key: &KeyRef, upstream_model: &str, now: Instant) -> Op
     lock()
         .keys
         .get(&(key.relay_id.clone(), key.key_id.clone()))
-        .and_then(|health| health.cooling_for(upstream_model, now))
+        .and_then(|health| health.cooling_for(key.purpose, upstream_model, now))
+}
+
+/// 手动复测只允许恢复这次测试前已存在的普通限流。检查与清理放在同一把锁下，
+/// 新的 429、额度耗尽、鉴权失败和其它模型或审批通道都不受影响（#3348）。
+pub(super) fn probe_rate_limit(
+    key: &KeyRef,
+    model: &str,
+    started: Instant,
+    release: bool,
+) -> bool {
+    let now = Instant::now();
+    let mut state = lock();
+    let Some(entry) = state.keys.get_mut(&(key.relay_id.clone(), key.key_id.clone())) else {
+        return false;
+    };
+    if key.purpose != RequestPurpose::General || model.trim().is_empty()
+        || entry.disabled_fingerprint.is_some()
+        || entry.cooling_for(key.purpose, "", now).is_some()
+        || entry.breaker_for(key.purpose, model, now).is_some()
+    {
+        return false;
+    }
+    let Some(target) = entry.models.get_mut(&(key.purpose, model.trim().to_owned())) else {
+        return false;
+    };
+    if !target.rate_limit_source.is_some_and(|(since, fp)| since < started && fp == key.fingerprint)
+        || !target.rate_limit_until.is_some_and(|until| until > now)
+        || target.quota.is_some_and(|(_, until, _)| until > now)
+    {
+        return false;
+    }
+    if release {
+        target.rate_limit_until = None;
+        target.rate_limit_source = None;
+        target.consecutive_rate_limits = 0;
+    }
+    true
 }
 
 /// 「请求避震」退避前后各查一次：这个 Key 用 `upstream_model` 现在还该不该再发。
@@ -723,22 +844,18 @@ pub fn retry_blocked(key: &KeyRef, upstream_model: &str, now: Instant) -> Option
         if health.disabled_fingerprint == Some(key.fingerprint) {
             return Some("key_disabled");
         }
-        if health.cooling_for(upstream_model, now).is_some() {
+        if health.cooling_for(key.purpose, upstream_model, now).is_some() {
             return Some("cooling");
         }
     }
-    state
-        .providers
-        .get(&key.relay_id)
-        .and_then(|provider| provider.open_until)
-        .is_some_and(|open_until| open_until > now)
-        .then_some("breaker_open")
+    state.keys.get(&(key.relay_id.clone(), key.key_id.clone()))
+        .and_then(|health| health.breaker_for(key.purpose, upstream_model, now))
+        .map(|_| "breaker_open")
 }
 
 /// 记一次失败。返回是否应该换下一个候选。
 ///
-/// 429 限流只冷却 `upstream_model` 这一个模型（#3229）；额度耗尽、官方登录 401 仍冷却整个 Key，
-/// Key 失效停用整个 Key。`upstream_model` 为空（不知道发的是哪个模型）时 429 也冷却整个 Key。
+/// 429、额度耗尽和熔断只影响这个用途的上游模型。空模型只覆盖同用途，认证失效影响整个 Key。
 pub fn record_failure(
     key: &KeyRef,
     upstream_model: &str,
@@ -765,41 +882,42 @@ pub fn record_failure_with_policy(
     entry.last_failure_at_ms = Some(now_unix_ms());
     match class {
         FailureClass::RateLimited { retry_after } => {
-            let model = model_key(upstream_model);
-            if model.is_empty() {
-                entry.quota_cooldown_started_at = None;
-                entry.consecutive_rate_limits = entry.consecutive_rate_limits.saturating_add(1);
-                let backoff = rate_limit_backoff(*retry_after, entry.consecutive_rate_limits);
-                entry.cooldown_until = Some(now + backoff);
-            } else {
-                let cooldown = entry.models.entry(model).or_default();
-                cooldown.consecutive_rate_limits =
-                    cooldown.consecutive_rate_limits.saturating_add(1);
-                let backoff = rate_limit_backoff(*retry_after, cooldown.consecutive_rate_limits);
-                cooldown.cooldown_until = Some(now + backoff);
-            }
+            let model = entry.for_failure(key.purpose, upstream_model, now);
+            model.consecutive_rate_limits = model.consecutive_rate_limits.saturating_add(1);
+            let backoff = rate_limit_backoff(*retry_after, model.consecutive_rate_limits);
+            let until = now.checked_add(backoff).unwrap_or(now + RATE_LIMIT_MAX_COOLDOWN);
+            model.rate_limit_until = model.rate_limit_until.max(Some(until));
+            model.rate_limit_source = Some((now, key.fingerprint));
         }
         FailureClass::QuotaExhausted { reset_after } => {
-            entry.cooldown_until = Some(now + reset_after.unwrap_or(QUOTA_DEFAULT_COOLDOWN));
-            entry.quota_cooldown_started_at = Some(now);
+            let model = entry.for_failure(key.purpose, upstream_model, now);
+            let capped = reset_after.map(|wait| wait.min(QUOTA_MAX_COOLDOWN));
+            let until = capped
+                .and_then(|wait| now.checked_add(wait))
+                .unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
+            let wait_ms =
+                capped.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            let clearable_ms = now_unix_ms().saturating_add(wait_ms);
+            model.quota = Some(match model.quota.filter(|(_, prev, _)| *prev > now) {
+                Some((_, prev, prev_clearable)) => (now, prev.max(until), prev_clearable.max(clearable_ms)),
+                None => (now, until, clearable_ms),
+            });
         }
         FailureClass::AuthInvalid if is_official_key(key) => {
-            entry.cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
-            entry.quota_cooldown_started_at = None;
+            entry.auth_cooldown_until = Some(now + OFFICIAL_AUTH_COOLDOWN);
         }
         FailureClass::AuthInvalid if !disable_on_auth_error => {
-            entry.cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
-            entry.quota_cooldown_started_at = None;
+            entry.auth_cooldown_until = Some(now + AUTH_FAILURE_COOLDOWN);
         }
         FailureClass::AuthInvalid => {
             entry.disabled_fingerprint = Some(key.fingerprint);
         }
         FailureClass::ServerError => {
-            let provider = state.providers.entry(key.relay_id.clone()).or_default();
-            provider.consecutive_errors = provider.consecutive_errors.saturating_add(1);
-            if provider.consecutive_errors >= BREAKER_THRESHOLD {
-                provider.open_until = Some(now + BREAKER_OPEN);
-                provider.consecutive_errors = 0;
+            let model = entry.for_failure(key.purpose, upstream_model, now);
+            model.consecutive_errors = model.consecutive_errors.saturating_add(1);
+            if model.consecutive_errors >= BREAKER_THRESHOLD {
+                model.open_until = Some(now + BREAKER_OPEN);
+                model.consecutive_errors = 0;
             }
         }
         FailureClass::Failover | FailureClass::ClientError => {}
@@ -809,29 +927,17 @@ pub fn record_failure_with_policy(
 
 /// 记一次成功：清掉限流计数、关闭熔断，并把会话粘到这个 Key 上。
 ///
-/// 清掉整个 Key 的冷却和 `upstream_model` 这个模型的限流冷却；同一个 Key 上别的模型被限流的记录不动
-/// （那个模型还没恢复）。`upstream_model` 为空时清掉这个 Key 的全部限流冷却。
+/// 成功只清理同用途、同模型的故障，不替其它通道续期或解除限制。
 pub fn record_success(key: &KeyRef, upstream_model: &str, conversation: Option<&str>) {
     let mut state = lock();
-    if let Some(entry) = state
-        .keys
-        .get_mut(&(key.relay_id.clone(), key.key_id.clone()))
-    {
-        entry.consecutive_rate_limits = 0;
-        entry.cooldown_until = None;
-        entry.quota_cooldown_started_at = None;
-        let model = model_key(upstream_model);
-        if model.is_empty() {
-            entry.models.clear();
-        } else {
-            entry.models.remove(&model);
-        }
-        // 能成功就说明凭据是好的（例如刚刷新过）。
+    if let Some(entry) = state.keys.get_mut(&(key.relay_id.clone(), key.key_id.clone())) {
+        entry.auth_cooldown_until = None;
         entry.disabled_fingerprint = None;
+        entry.models.remove(&(key.purpose, upstream_model.trim().to_string()));
+        entry.models.remove(&(key.purpose, String::new()));
     }
-    if let Some(provider) = state.providers.get_mut(&key.relay_id) {
-        provider.consecutive_errors = 0;
-        provider.open_until = None;
+    if key.purpose == RequestPurpose::AutoReview {
+        return;
     }
     if let Some(conversation) = conversation.filter(|value| !value.trim().is_empty()) {
         if state.sticky.len() >= STICKY_LIMIT {
@@ -858,15 +964,76 @@ pub(super) fn official_health_key(relay: &RelayProfile) -> (String, String) {
     (relay.id.clone(), account_key_id(relay, OFFICIAL_KEY_ID))
 }
 
-/// 只解除这次重置之前已有的账号级额度冷却。
+/// 该凭据在该上游模型上是否存在正在生效的「额度耗尽」冷却（不含普通 429 限流、5xx 熔断或鉴权冷却）。
+pub(super) fn has_active_quota_cooldown(
+    relay_id: &str,
+    key_id: &str,
+    upstream_model: &str,
+    purpose: RequestPurpose,
+    now: Instant,
+) -> bool {
+    active_quota_cooldown_remaining(relay_id, key_id, upstream_model, purpose, now).is_some()
+}
+
+/// 该凭据在该上游模型上正在生效的「额度耗尽」冷却剩余时长（若有多个取最长的）；无冷却返回 None。
+pub(super) fn active_quota_cooldown_remaining(
+    relay_id: &str,
+    key_id: &str,
+    upstream_model: &str,
+    purpose: RequestPurpose,
+    now: Instant,
+) -> Option<Duration> {
+    lock()
+        .keys
+        .get(&(relay_id.to_string(), key_id.to_string()))
+        .and_then(|health| {
+            health
+                .matching(purpose, upstream_model)
+                .filter_map(|model| model.quota.map(|(_, until, _)| until))
+                .filter(|until| *until > now)
+                .max()
+                .map(|until| until - now)
+        })
+}
+
+/// 只解除对应账号在本次重置之前的普通模型额度冷却。
 pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Instant) {
     let mut state = lock();
-    if let Some(entry) = state.keys.get_mut(key)
-        && entry.quota_cooldown_started_at.is_some_and(|since| since <= reset_started_at)
-    {
-        entry.cooldown_until = None;
-        entry.quota_cooldown_started_at = None;
-        if entry.last_failure.as_deref() == Some("quota_exhausted") {
+    if let Some(entry) = state.keys.get_mut(key) {
+        for ((purpose, _), health) in &mut entry.models {
+            if *purpose == RequestPurpose::General
+                && health.quota.is_some_and(|(since, _, _)| since <= reset_started_at)
+            {
+                health.quota = None;
+            }
+        }
+        if entry.last_failure.as_deref() == Some("quota_exhausted")
+            && entry.models.values().all(|m| m.quota.is_none())
+        {
+            entry.last_failure = None;
+            entry.last_failure_at_ms = None;
+        }
+    }
+}
+
+/// 权威额度刷新（`wham/usage`）确认官方账号可用时，解除普通通道的额度冷却：上游没给重置时间、按默认 1 小时
+/// 冷却的，以及重置时间已过、但系统休眠让 `Instant` 停走而还没结束的。重置时间没到的不动。
+/// 不影响普通 429 限流、5xx 熔断、鉴权冷却与自动审批通道。
+pub(super) fn clear_quota_cooldown_before_ms(key: &(String, String), observed_at_ms: u64) {
+    let mut state = lock();
+    if let Some(entry) = state.keys.get_mut(key) {
+        for ((purpose, _), health) in &mut entry.models {
+            if *purpose == RequestPurpose::General
+                && health
+                    .quota
+                    .is_some_and(|(_, _, clearable_ms)| clearable_ms <= observed_at_ms)
+            {
+                health.quota = None;
+            }
+        }
+        if entry.last_failure.as_deref() == Some("quota_exhausted")
+            && entry.models.values().all(|m| m.quota.is_none())
+        {
             entry.last_failure = None;
             entry.last_failure_at_ms = None;
         }
@@ -877,7 +1044,6 @@ pub(super) fn clear_quota_cooldown(key: &(String, String), reset_started_at: Ins
 pub fn reset(relay_id: &str) {
     let mut state = lock();
     state.keys.retain(|(relay, _), _| relay != relay_id);
-    state.providers.remove(relay_id);
     state.sticky.retain(|(relay, _), _| relay != relay_id);
     state.round_robin.remove(relay_id);
 }
@@ -894,7 +1060,6 @@ pub fn clear_auth_disabled() {
 /// 某个 Key 被删除或换成新值（#2782）：清掉它的冷却 / 停用记录、限速计数，以及固定到它的会话。
 ///
 /// 会话固定指向已删的 Key 时，下次请求按策略重新选 Key；进行中的请求名额释放时找不到计数，自然无事。
-/// 供应商级的熔断不动：那是上游地址的问题，与哪个 Key 无关。
 pub fn forget_key(relay_id: &str, key_id: &str) {
     let mut state = lock();
     state.keys.remove(&(relay_id.to_string(), key_id.to_string()));
@@ -966,22 +1131,24 @@ pub fn snapshot(now: Instant) -> PoolSnapshot {
         (left.relay_id.as_str(), left.key_id.as_str())
             .cmp(&(right.relay_id.as_str(), right.key_id.as_str()))
     });
-    let mut providers = state
-        .providers
-        .iter()
-        .map(|(relay_id, health)| {
-            let remaining = health
-                .open_until
-                .filter(|until| *until > now)
-                .map(|until| (until - now).as_millis() as u64);
-            ProviderHealthView {
-                relay_id: relay_id.clone(),
-                breaker_open: remaining.is_some(),
-                remaining_ms: remaining,
-                consecutive_errors: health.consecutive_errors,
+    // 前端的供应商摘要仍只展示一行，实际调度不使用聚合值。
+    let mut summaries = HashMap::<&str, ProviderHealthView>::new();
+    for ((id, _), health) in &state.keys {
+        for model in health.models.values() {
+            if model.open_until.is_none() && model.consecutive_errors == 0 {
+                continue;
             }
-        })
-        .collect::<Vec<_>>();
+            let view = summaries.entry(id).or_insert_with(|| ProviderHealthView {
+                relay_id: id.clone(), breaker_open: false, remaining_ms: None, consecutive_errors: 0,
+            });
+            if let Some(until) = model.open_until.filter(|until| *until > now) {
+                view.breaker_open = true;
+                view.remaining_ms = view.remaining_ms.max(Some((until - now).as_millis() as u64));
+            }
+            view.consecutive_errors = view.consecutive_errors.max(model.consecutive_errors);
+        }
+    }
+    let mut providers = summaries.into_values().collect::<Vec<_>>();
     providers.sort_by(|left, right| left.relay_id.cmp(&right.relay_id));
     PoolSnapshot { keys, providers }
 }
@@ -1175,6 +1342,9 @@ mod tests {
     use crate::settings::{RelayApiKey, RelayMode};
     use reqwest::header::{HeaderMap, HeaderValue};
 
+    // clear_auth_disabled 会清空进程里所有供应商的认证停用状态。
+    static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn quota_reset_releases_only_the_matching_accounts_older_quota_cooldown() {
         let mut profile = relay("quota-reset-account", &[]);
@@ -1182,6 +1352,7 @@ mod tests {
         let key = KeyRef {
             relay_id: profile.id.clone(),
             key_id: profile.account_id.clone(),
+            purpose: Default::default(),
             fingerprint: 0,
         };
         let primary = KeyRef { key_id: OFFICIAL_KEY_ID.into(), ..key.clone() };
@@ -1262,6 +1433,13 @@ mod tests {
             ),
             (
                 429,
+                none.clone(),
+                r#"{"error":{"type":"FreeUsageLimitError","message":"Free models work in OpenCode"}}"#,
+                FailureClass::ClientError,
+            ),
+            (410, none.clone(), r#"{"error":"Model retired"}"#, FailureClass::ClientError),
+            (
+                429,
                 headers(&[("retry-after-ms", "1500")]),
                 "{}",
                 FailureClass::RateLimited {
@@ -1287,6 +1465,18 @@ mod tests {
                 FailureClass::QuotaExhausted {
                     reset_after: Some(Duration::from_secs(3600)),
                 },
+            ),
+            (
+                429,
+                none.clone(),
+                r#"{"error":{"code":"usage_limit_exceeded"}}"#,
+                FailureClass::QuotaExhausted { reset_after: None },
+            ),
+            (
+                429,
+                none.clone(),
+                r#"{"error":{"message":"The usage limit has been reached"}}"#,
+                FailureClass::QuotaExhausted { reset_after: None },
             ),
             (
                 402,
@@ -1396,6 +1586,7 @@ mod tests {
 
     #[test]
     fn auth_invalid_disables_until_key_changes() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let mut relay = relay("kp-auth", &[("a", "sk-a"), ("b", "sk-b")]);
         let now = Instant::now();
         let key_a = expand_keys(&relay)[0].key.clone();
@@ -1410,6 +1601,7 @@ mod tests {
     /// 账号类供应商不存 `api_key`：401 后刷新或重新登录（auth_contents 变了）就恢复，成功一次也恢复。
     #[test]
     fn account_provider_recovers_after_token_changes() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let mut relay = relay("kp-account", &[]);
         relay.api_key = String::new();
         relay.auth_contents = r#"{"access_token":"old"}"#.to_string();
@@ -1483,6 +1675,46 @@ mod tests {
     }
 
     #[test]
+    fn explicit_probe_recovery_rejects_newer_failures_changed_keys_and_quota() {
+        let relay = relay("kp-probe-race", &[]);
+        let key = expand_keys(&relay).remove(0).key;
+        let wait = FailureClass::RateLimited { retry_after: Some(Duration::from_secs(120)) };
+        let before = Instant::now() - Duration::from_secs(1);
+        record_failure(&key, "m", &wait, before);
+        let started = Instant::now();
+        assert!(probe_rate_limit(&key, "m", started, false));
+        let changed = KeyRef { fingerprint: key.fingerprint.wrapping_add(1), ..key.clone() };
+        assert!(!probe_rate_limit(&changed, "m", started, true));
+        record_failure(&key, "m", &wait, started);
+        assert!(!probe_rate_limit(&key, "m", started, true));
+        record_failure(&key, "m", &FailureClass::QuotaExhausted { reset_after: None }, Instant::now());
+        assert!(!probe_rate_limit(&key, "m", Instant::now(), true));
+        assert_eq!(retry_blocked(&key, "m", Instant::now()), Some("cooling"));
+        reset(&relay.id);
+    }
+
+    #[test]
+    fn server_failures_and_recovery_do_not_cross_key_model_or_review_channels() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+        let relay = relay("kp-review-breaker", &[("a", "sk-a"), ("b", "sk-b")]);
+        let now = Instant::now();
+        let normal = expand_keys(&relay)[0].key.clone();
+        let review = KeyRef { purpose: RequestPurpose::AutoReview, ..normal.clone() };
+        for _ in 0..BREAKER_THRESHOLD {
+            record_failure(&normal, "m", &FailureClass::ServerError, now);
+        }
+        assert_eq!(available_ids(&relay, "m", now), ["b"]);
+        assert_eq!(retry_blocked(&normal, "m", now), Some("breaker_open"));
+        assert_eq!(retry_blocked(&review, "m", now), None);
+        assert_eq!(retry_blocked(&normal, "other", now), None);
+        record_success(&review, "m", None);
+        assert!(breaker_open_for(&normal, "m", now));
+        record_failure(&normal, "m", &FailureClass::AuthInvalid, now);
+        assert_eq!(retry_blocked(&review, "m", now), Some("key_disabled"));
+        reset(&relay.id);
+    }
+
+    #[test]
     fn repeated_server_errors_open_the_breaker() {
         let relay = relay("kp-breaker", &[("a", "sk-a")]);
         let now = Instant::now();
@@ -1490,12 +1722,12 @@ mod tests {
         for _ in 0..BREAKER_THRESHOLD {
             record_failure(&key, "m", &FailureClass::ServerError, now);
         }
-        let (keys, soonest) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
-        assert!(keys.is_empty());
-        assert_eq!(soonest, Some(BREAKER_OPEN));
+        let order = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, None, now, false);
+        assert!(order.available.is_empty());
+        assert_eq!(order.soonest, Some(BREAKER_OPEN));
+        assert_eq!(available_ids(&relay, "other-model", now).len(), 1);
         record_success(&key, "m", None);
-        let (keys, _) = order_keys(&relay, KeyRotationMode::Sticky, None, now);
-        assert_eq!(keys.len(), 1);
+        assert_eq!(available_ids(&relay, "m", now).len(), 1);
     }
 
     /// 429 没给 Retry-After 时看限流重置头（#2802）：超限的那一项（remaining 为 0）说了算。
@@ -1619,7 +1851,7 @@ mod tests {
         }
         let order = order_keys_detailed(&relay, "m", KeyRotationMode::Sticky, None, now, false);
         assert!(order.available.is_empty());
-        assert_eq!(order.soonest, Some(BREAKER_OPEN));
+        assert_eq!(order.soonest, Some(Duration::from_secs(8)));
         let reasons = order
             .waiting
             .iter()
@@ -1673,9 +1905,9 @@ mod tests {
         assert_eq!(available_ids(&relay, "gpt-888", now + Duration::from_secs(10)), vec![PRIMARY_KEY_ID]);
     }
 
-    /// 额度耗尽仍冷却整个 Key：换哪个模型都一样用不了。
+    /// #3871 同一凭据的其它模型仍可用。
     #[test]
-    fn quota_exhausted_still_cools_the_whole_key() {
+    fn quota_exhaustion_cools_only_the_matching_model() {
         let relay = relay("kp-model-quota", &[("a", "sk-a"), ("b", "sk-b")]);
         let now = Instant::now();
         let key_a = expand_keys(&relay)[0].key.clone();
@@ -1688,9 +1920,10 @@ mod tests {
             now,
         );
         assert_eq!(available_ids(&relay, "gpt-888", now), vec!["b"]);
-        assert_eq!(available_ids(&relay, "other-model", now), vec!["b"]);
-        assert_eq!(available_ids(&relay, "", now), vec!["b"]);
-        assert_eq!(cooling_remaining(&key_a, "other-model", now), Some(Duration::from_secs(600)));
+        assert_eq!(available_ids(&relay, "other-model", now), vec!["a", "b"]);
+        assert_eq!(available_ids(&relay, "", now), vec!["a", "b"]);
+        assert_eq!(cooling_remaining(&key_a, "other-model", now), None);
+        assert_eq!(cooling_remaining(&key_a, "gpt-888", now), Some(Duration::from_secs(600)));
     }
 
     /// 界面上的「重置」和删 / 改 Key 同样清掉按模型记的冷却。
@@ -1858,6 +2091,7 @@ mod tests {
 
     #[test]
     fn disable_on_auth_error_false_cools_instead_of_disabling_and_clear_unblocks() {
+        let _guard = AUTH_TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let relay = relay("kp-auth-policy-3386", &[("a", "sk-a")]);
         let key = expand_keys(&relay)[0].key.clone();
         let now = Instant::now();
@@ -1903,5 +2137,122 @@ mod tests {
         let generic_409 = br#"{"error":{"message":"resource busy"}}"#;
         assert!(!is_encrypted_agent_owner_conflict(409, generic_409));
         assert_eq!(classify_failure(409, &headers, generic_409), FailureClass::Failover);
+    }
+
+    /// 上游 429 的重置头若给出超出 Duration 上限的数值（如单位时长或超大伪时间戳），
+    /// 应按无法解析处理返回 None，而不是让 Duration::from_secs_f64 直接 panic。
+    #[test]
+    fn rate_limit_reset_extreme_values_do_not_panic() {
+        for value in [
+            "100000000000000000000s",
+            "100000000000000000000000",
+            "99999999999999999999h30m",
+        ] {
+            let class = classify_failure(
+                429,
+                &headers(&[("x-ratelimit-reset-requests", value)]),
+                b"{}",
+            );
+            assert_eq!(
+                class,
+                FailureClass::RateLimited { retry_after: None },
+                "超大重置头值应按未提供处理: {value}"
+            );
+        }
+    }
+
+    /// 额度耗尽正文里的 resets_at 时间戳溢出 Duration 时，不应 panic，应回退到 Retry-After。
+    #[test]
+    fn quota_reset_after_overflow_falls_back_to_retry_after() {
+        let body =
+            br#"{"error":{"type":"usage_limit_reached","resets_at":100000000000000000000000}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "60")]), body),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(60))
+            }
+        );
+    }
+
+    /// resets_in_seconds 为 null 或非数字时，不能把后续其它 JSON 字段里的数字当成重置秒数。
+    #[test]
+    fn quota_reset_in_seconds_does_not_scan_into_next_field() {
+        let body = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":null,"max_wait_seconds":7200}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "30")]), body),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(30))
+            },
+            "null 的 resets_in_seconds 不应吞掉后面的 7200"
+        );
+        // 中转把上游错误转义后塞进 message 字符串，仍要读出来（一层、两层转义，值带不带引号都行）。
+        for nested in [
+            r#"{"error":{"message":"{\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":3600}}"}}"#,
+            r#"{"error":{"message":"{\\\"type\\\":\\\"usage_limit_reached\\\",\\\"resets_in_seconds\\\": \\\"3600\\\"}"}}"#,
+            r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":null},"upstream":{"resets_in_seconds":3600}}"#,
+        ] {
+            assert_eq!(
+                classify_failure(429, &headers(&[]), nested.as_bytes()),
+                FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(3600)) },
+                "{nested}"
+            );
+        }
+        // 引号包裹的数字秒数仍兼容解析。
+        let quoted = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds": "45"}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), quoted),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(45))
+            }
+        );
+    }
+
+    #[test]
+    fn excessive_retry_after_and_quota_reset_are_capped() {
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "999999999")]), b"{}"),
+            FailureClass::RateLimited {
+                retry_after: Some(RATE_LIMIT_RETRY_AFTER_MAX)
+            }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after-ms", "1e30")]), b"{}"),
+            FailureClass::RateLimited {
+                retry_after: Some(RATE_LIMIT_RETRY_AFTER_MAX)
+            }
+        );
+        let huge_quota = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":9999999999}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), huge_quota),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(QUOTA_MAX_COOLDOWN)
+            }
+        );
+
+        let relay = relay("kp-cap-direct", &[("a", "sk-a")]);
+        let key = expand_keys(&relay)[0].key.clone();
+        let now = Instant::now();
+        record_failure(
+            &key,
+            "m",
+            &FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(365 * 24 * 3600)),
+            },
+            now,
+        );
+        assert_eq!(
+            cooling_remaining(&key, "m", now),
+            Some(RATE_LIMIT_RETRY_AFTER_MAX)
+        );
+        record_failure(
+            &key,
+            "m2",
+            &FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(365 * 24 * 3600)),
+            },
+            now,
+        );
+        assert_eq!(cooling_remaining(&key, "m2", now), Some(QUOTA_MAX_COOLDOWN));
+        reset(&relay.id);
     }
 }

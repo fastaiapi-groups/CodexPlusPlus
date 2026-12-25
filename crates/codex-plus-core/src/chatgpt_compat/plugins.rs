@@ -84,10 +84,21 @@ pub async fn reply(method: &str, target: &str, headers: &str, body: &[u8]) -> Op
                     with_catalog(&home, |catalog| detail_reply(catalog, id, &installed_store().load()))
                         .await,
                 ),
-                ("POST", "install") => Some(
-                    with_catalog(&home, |catalog| install_reply(catalog, id, &installed_store())).await,
-                ),
-                ("POST", "uninstall") => Some(uninstall_reply(id, &installed_store())),
+                ("POST", "install") => {
+                    if !super::is_allowed_local_request(headers) {
+                        return Some(json_reply(403, json!({ "detail": "forbidden" })));
+                    }
+                    Some(
+                        with_catalog(&home, |catalog| install_reply(catalog, id, &installed_store()))
+                            .await,
+                    )
+                }
+                ("POST", "uninstall") => {
+                    if !super::is_allowed_local_request(headers) {
+                        return Some(json_reply(403, json!({ "detail": "forbidden" })));
+                    }
+                    Some(uninstall_reply(id, &installed_store()))
+                }
                 _ => None,
             }
         }
@@ -445,7 +456,7 @@ fn install_reply(catalog: &Catalog, id: &str, store: &InstalledStore) -> PluginR
     if hosted_only(plugin) {
         return json_reply(
             403,
-            json!({ "detail": "这个插件只有 ChatGPT 托管的连接器，虚拟账号连不上" }),
+            json!({ "detail": "这个插件只有 ChatGPT 托管的连接器，纯 API 模式连不上" }),
         );
     }
     store.update(|plugins| {

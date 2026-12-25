@@ -8,8 +8,8 @@ import {
   ScrollText,
   GitBranch,
   Layers3,
-  LayoutDashboard,
   Languages,
+  LayoutDashboard,
   House,
   List,
   Loader2,
@@ -46,7 +46,8 @@ import { AgentGlyph, useGatewayPayload } from "./hub-shared";
 import { paletteShortcut } from "./command-palette-model";
 import { agentName } from "./gateway-model";
 import { agentTabGroups, pageVisibleForTool } from "./page-groups";
-import { getLanguage, t, tf, toggleLanguage } from "@/i18n";
+import { AppSelect } from "./AppSelect";
+import { getLanguage, setLanguage, t, tf } from "@/i18n";
 import type { Theme, ToolEntry } from "./app-types";
 import { APP_LOGO_URL } from "./app-shared";
 import { showAccountRoute } from "./fastaiapi/navigation";
@@ -125,7 +126,7 @@ export function CustomizeTabs({ route, activeTool, onNavigate }: { route: Route;
  * 唯一的侧栏（参照 Cursor 的布局）。
  *
  * 主模式：
- * - 顶部是 ⌘K 搜索；其后几个常用入口：总览、供应商、Agent 接入、用量、自定义（拓展 / MCP / Skills）、会话；
+ * - 顶部是 ⌘K 搜索；其后两组：首页 / 会话 / 用量，和所有 Agent 共用的本地服务 / 工具与提示词 / Computer Use；
  * - 「Agent」：每个 Agent 一行（状态点表示接入方式），它自己的页面在内容区顶部的胶囊里；
  * - 底部是网关状态卡和「Codex++ 版本 · 齿轮」。
  *
@@ -202,7 +203,6 @@ export function AppSidebar({
   const [collapsedAgent, setCollapsedAgent] = useState<string | null>(null);
   const settingsMode = settingsModeRoutes.has(route);
   const onGlobalPage = globalNavigationRoutes.includes(route);
-  const languageLabel = getLanguage() === "en" ? t("切换到中文") : t("切换到英文");
   const themeLabel = theme === "dark" ? t("切换到浅色") : t("切换到深色");
   const connectedAgents = new Set((gateway?.agents ?? []).filter((agent) => agent.enabled).map((agent) => agent.agent as string));
   // 供应商日常在 Codex 里管：没有 Agent 接入网关时，网关一组和接入方式的状态点都不显示。
@@ -277,9 +277,10 @@ export function AppSidebar({
         </nav>
         <footer className="cx-side-foot">
           <span className="cx-side-version">{version ? `Codex++ ${version}` : "Codex++"}{devBuild && <b className="cx-dev-badge" title="本地开发版">DEV</b>}</span>
-          <button aria-label={languageLabel} className="cx-icon-button" onClick={() => void toggleLanguage()} title={languageLabel} type="button">
-            <Languages aria-hidden="true" />
-          </button>
+          {/* 管理器界面语言：三选项下拉，选项用原生书写语言名（不随界面语言翻译，同 macOS 惯例）。 */}
+          <AppSelect className="cx-side-lang" size="sm" ariaLabel={t("界面语言")} title={t("界面语言")} value={getLanguage()} triggerIcon={<Languages aria-hidden="true" />} menuWidth={140}
+            options={[{ value: "zh", label: "简体中文" }, { value: "zh-TW", label: "繁體中文" }, { value: "en", label: "English" }]}
+            onChange={(language) => { void setLanguage(language); }} />
           <button aria-label={themeLabel} className="cx-icon-button" onClick={onToggleTheme} title={themeLabel} type="button">
             {theme === "dark" ? <Sun aria-hidden="true" /> : <Moon aria-hidden="true" />}
           </button>
@@ -288,27 +289,29 @@ export function AppSidebar({
     );
   }
 
-  // 主模式的入口：每项对应一条路由，match 里的路由都算选中（用量的两个页签、工具与提示词 的两个胶囊）。
-  // 第一组是首页（赞助商推荐）、总览（实时拓扑与最近请求）、工具与提示词、Computer Use（仅 macOS）、会话、用量、本地服务。万物皆拓展按 Agent 拆开，在 Codex / Claude Desktop 各自的页签里。
+  // 主模式的入口：每项对应一条路由，match 里的路由都算选中（用量的两个页签、工具与提示词的三个页签）。
+  // 第一组是每天看的（首页、会话、用量），第二组是所有 Agent 共用的配置（本地服务、工具与提示词、Computer Use）。
+  // 万物皆拓展按 Agent 拆开，在 Codex / Claude Desktop 各自的页面里。
   type SideEntry = { key: string; route: Route; label: string; icon: LucideIcon; match: Route[]; tour?: string };
-  // 用量也记直连代理的请求，不算网关专属。
-  const general: SideEntry[] = ([
+  const daily: SideEntry[] = ([
     // FastAiApi：账号概览、使用教程、反馈、手册排在最前。
     { key: "fastai-account", route: "overview", label: t("概览"), icon: LayoutDashboard, match: ["overview"] },
     { key: "fastai-guide", route: "apiGuide", label: "使用教程", icon: BookOpen, match: ["apiGuide"] },
     { key: "fastai-feedback", route: "feedback", label: "反馈", icon: MessageCircle, match: ["feedback"] },
     { key: "fastai-manual", route: "manual", label: "手册", icon: BookOpen, match: ["manual"] },
     { key: "home", route: "home", label: t("首页"), icon: House, match: ["home"] },
-    { key: "hub", route: "hub", label: t("总览"), icon: LayoutDashboard, match: ["hub"] },
-    { key: "customize", route: "context", label: t("工具与提示词"), icon: Network, match: customizeRoutes, tour: "management" },
-    // 给任意 Agent 接入 Computer Use：和 MCP 一样跨 Agent，放在主侧栏；它依赖 macOS 版 ChatGPT.app，其他平台不占侧栏位置（⌘K 仍能搜到说明）。
-    ...(computerUseSupported ? [{ key: "computerUse", route: "computerUse" as Route, label: "Computer Use", icon: MousePointerClick, match: ["computerUse" as Route] }] : []),
     { key: "sessions", route: "sessions", label: t("会话"), icon: MessagesSquare, match: ["sessions"] },
+    // 用量也记直连代理的请求，不算本地服务专属。
     { key: "usage", route: "gatewayUsage", label: t("用量"), icon: BarChart3, match: ["gatewayUsage", "requestLog"] },
-    // 本地服务（原「聚合网关」一整组）只占一个入口，页内两个页签（服务与接入、路由）。
-    { key: "localService", route: "gateway", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
   ] satisfies SideEntry[]).filter((entry) => showAccountRoute(entry.route));
-  // 本地服务只占第一组里一个入口；声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
+  const shared: SideEntry[] = ([
+    // 本地服务只占一个入口，页内三个页签（总览、服务与接入、路由）。
+    { key: "localService", route: "hub", label: t("本地服务"), icon: Waypoints, match: ["gatewaySettings", ...localServiceRoutes] },
+    { key: "customize", route: "context", label: t("工具与提示词"), icon: Network, match: customizeRoutes, tour: "management" },
+    // 给任意 Agent 接入 Computer Use：和 MCP 一样跨 Agent；它依赖 macOS 版 ChatGPT.app，其他平台不占侧栏位置（⌘K 仍能搜到说明）。
+    ...(computerUseSupported ? [{ key: "computerUse", route: "computerUse" as Route, label: "Computer Use", icon: MousePointerClick, match: ["computerUse" as Route] }] : []),
+  ] satisfies SideEntry[]).filter((entry) => showAccountRoute(entry.route));
+  // 声明在 gateway 分组的拓展页面并进其余拓展页面那一节。
   // `gateway` 是已发布的清单分组名，照旧认。
   const extensionItems = (["gateway", "management", "tools"] as ManagerNavGroup[]).flatMap((group) => managerNavPages(extensionPages, group));
   const renderEntry = (item: SideEntry) => {
@@ -360,7 +363,8 @@ export function AppSidebar({
 
       <nav aria-label={t("主导航")} className="cx-side-nav" ref={navRef}>
         <i aria-hidden="true" className="cx-side-indicator" />
-        <div className="cx-side-group">{general.map(renderEntry)}</div>
+        <div className="cx-side-group">{daily.map(renderEntry)}</div>
+        <div className="cx-side-group">{shared.map(renderEntry)}</div>
 
         <div className="cx-side-group" data-tour="agents">
           <div className="cx-side-heading">

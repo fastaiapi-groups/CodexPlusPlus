@@ -8,7 +8,7 @@ use codex_plus_core::relay_config::{
     chatgpt_auth_status_from_home, cleanup_unsupported_approval_policies_in_home,
     clear_managed_proxy_config_for_uninstall, clear_relay_config_to_home,
     clear_relay_config_to_home_with_auth,
-    delete_context_entry_from_common_config, ensure_active_protocol_proxy_config_in_home,
+    delete_context_entry_from_common_config, delete_context_entry_from_settings, ensure_active_protocol_proxy_config_in_home,
     extract_common_config_from_config, list_context_entries_from_common_config,
     merge_common_config_into_config, normalize_relay_profile_for_storage,
     prepare_common_config_for_apply, relay_config_status_from_home, relay_profile_api_key,
@@ -5158,6 +5158,32 @@ enabled = false
     assert!(!config.contains("[mcp_servers.turned_off]"));
 }
 
+/// #3923：删除要连供应商自己存的配置一起清，否则切回那家供应商又会带回来；没有这一条的配置一个字节都不动。
+#[test]
+fn delete_context_entry_from_settings_also_cleans_provider_configs() {
+    let untouched = "model = \"gpt-5\"   # 注释\n\n[mcp_servers.keep]\ncommand = \"keep\"\n";
+    let mut settings = BackendSettings {
+        relay_context_config_contents: "[mcp_servers.gone]\ncommand = \"npx\"\n".into(),
+        relay_profiles: [
+            "model = \"gpt-5\"\n\n[mcp_servers.gone]\ncommand = \"npx\"\n\n[mcp_servers.gone.env]\nA = \"1\"\n\n[mcp_servers.keep]\ncommand = \"keep\"\n",
+            "mcp_servers = { gone = { command = \"npx\" }, keep = { command = \"keep\" } }\n",
+            untouched,
+            "not = = toml",
+        ]
+        .map(|config| RelayProfile { config_contents: config.into(), ..Default::default() })
+        .to_vec(),
+        ..Default::default()
+    };
+    delete_context_entry_from_settings(&mut settings, "mcp", "gone").unwrap();
+    assert!(!settings.relay_context_config_contents.contains("gone"));
+    for profile in &settings.relay_profiles[..2] {
+        assert!(!profile.config_contents.contains("gone"), "{}", profile.config_contents);
+        assert!(profile.config_contents.contains("keep"));
+    }
+    assert_eq!(settings.relay_profiles[2].config_contents, untouched);
+    assert_eq!(settings.relay_profiles[3].config_contents, "not = = toml");
+}
+
 #[test]
 fn sync_live_config_context_entries_preserves_unmanaged_live_entries() {
     let live = r#"model = "gpt-5"
@@ -8386,6 +8412,65 @@ base_url = "https://api.agent.space/v1"
         serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
     for model in catalog["models"].as_array().unwrap() {
         assert_eq!(model["supports_search_tool"], true, "{}", model["slug"]);
+    }
+}
+
+/// #3878：Responses 供应商开启 `strip_responses_image_detail` 后，生成受管目录时应把
+/// `supports_image_detail_original` 置为 false（即使内置元数据或已保存覆写为 true），
+/// 避免 Codex 继续按原图细节发 `detail: "original"`；关闭开关后恢复。
+#[test]
+fn apply_strip_responses_image_detail_disables_image_detail_original_in_catalog() {
+    let temp = tempfile::tempdir().unwrap();
+    let profile = RelayProfile {
+        id: "opengateway-direct".to_string(),
+        name: "OpenGateway".to_string(),
+        model: "kimi-k2.5".to_string(),
+        upstream_base_url: "https://apis.opengateway.ai/v1".to_string(),
+        protocol: RelayProtocol::Responses,
+        relay_mode: RelayMode::PureApi,
+        strip_responses_image_detail: true,
+        model_metadata: serde_json::json!({
+            "kimi-k2.5": { "supports_image_detail_original": true }
+        })
+        .to_string(),
+        config_contents: r#"model = "kimi-k2.5"
+model_provider = "custom"
+
+[model_providers.custom]
+name = "custom"
+wire_api = "responses"
+requires_openai_auth = false
+base_url = "https://apis.opengateway.ai/v1"
+"#
+        .to_string(),
+        model_list: "kimi-k2.5".to_string(),
+        ..RelayProfile::default()
+    };
+
+    apply_relay_profile_files_to_home_with_context(temp.path(), &profile, "").unwrap();
+    let catalog_path = temp
+        .path()
+        .join("model-catalogs")
+        .join("opengateway-direct.json");
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        assert_eq!(
+            model["supports_image_detail_original"], false,
+            "开启 strip_responses_image_detail 后应关闭 supports_image_detail_original: {model}"
+        );
+    }
+
+    // 关闭开关后恢复模板与用户覆写的 true。
+    let off = RelayProfile {
+        strip_responses_image_detail: false,
+        ..profile
+    };
+    apply_relay_profile_files_to_home_with_context(temp.path(), &off, "").unwrap();
+    let catalog: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&catalog_path).unwrap()).unwrap();
+    for model in catalog["models"].as_array().unwrap() {
+        assert_eq!(model["supports_image_detail_original"], true, "{model}");
     }
 }
 
