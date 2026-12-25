@@ -58,7 +58,7 @@
 ## 2026-12-16 起的维护点（上游 2.9 拆分 App.tsx 之后）
 
 - 路由与导航在 `routes.ts`：`navigationSections` 由上游分组经 `showAccountRoute` 过滤；`overview`、`apiGuide`、`feedback`、`manual` 是自有路由，侧栏 `daily` / `shared` 均经 `showAccountRoute` 过滤（`AppSidebar.tsx`），启动默认路由 `loadInitialRoute()` 在 `app-support.ts` 中返回 `"overview"`。发行版隐藏 home、relay、relayEnvironment、requestLog、multiLaunch、computerUse、recommendations、agentCollaboration，工具只留 codex。
-- 「切换供应商」在 `fastaiapi/ProviderSwitch.tsx`，由账号概览页渲染（上游已删除 Codex 概览页）。
+- 「切换供应商」在 `fastaiapi/ProviderSwitch.tsx`，由账号概览页渲染（上游已删除 Codex 概览页）；`App.tsx` 中 `onCodexPage` 包含 `route === "overview"`，使账号概览页顶栏右侧同时保留「启动 / 重启 Codex」按钮。
 - 更新：上游的 Beta 通道、GitHub 镜像、SHA256SUMS 只有兼容接口（`update.rs` 末尾），设置页用 `false ?` 隐藏；`use-updates.ts` 保留 `FastAiApi 官网更新检查` 提示；不能把它们接回真实下载。
 - 启动向导默认不自动弹出；使用模式问卷上游已删除。
 - asset 协议为媒体视频预览保留开启、范围为空，`tauri.conf.json` 的 CSP `media-src` 允许 `asset:` / `http://asset.localhost` / `https://asset.localhost`；上游测试 `dream-skin.test.ts` 已按此改写。

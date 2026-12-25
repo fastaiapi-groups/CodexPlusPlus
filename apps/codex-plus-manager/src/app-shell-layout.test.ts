@@ -245,7 +245,7 @@ test("启动键在 Codex 顶栏操作之后，运行时可重启，侧栏可停�
   assert.ok(actionsSlot && actionsSlot.pos < launch[0].pos);
   assert.equal(prop("CodexLaunchButton", "state"), "codexLaunch");
   assert.match(entry.getText(), /onCodexPage \? <CodexLaunchButton/);
-  for (const route of ["relay", "multiLaunch", "enhance", "dreamSkin", "userScripts", "pluginMarket", "weixin", "agentSettings", "hub", "gateway", "sessions", "claude", "settings"]) {
+  for (const route of ["overview", "relay", "multiLaunch", "enhance", "dreamSkin", "userScripts", "pluginMarket", "weixin", "agentSettings", "hub", "gateway", "sessions", "claude", "settings"]) {
     assert.equal(evaluate(initial("onCodexPage"), { route, routeTool: routes.routeTool }), !["hub", "gateway", "sessions", "claude", "settings"].includes(route), route);
   }
   for (const host of ["AppSidebar", "GatewayPage"]) assert.equal(prop(host, "codexRun"), "codexRun");

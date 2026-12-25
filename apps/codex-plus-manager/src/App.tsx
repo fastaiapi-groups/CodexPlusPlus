@@ -1915,8 +1915,8 @@ export function App() {
     onStart: () => void claudeLocalRunAction("launch"),
     onStop: () => void claudeLocalRunAction("stop"),
   };
-  // Codex 专属页面提供启动入口。
-  const onCodexPage = routeTool(route) === "codex";
+  // Codex 专属页面及 FastAiApi 账号概览首页提供顶栏「启动 / 重启 Codex」入口。
+  const onCodexPage = routeTool(route) === "codex" || route === "overview";
   const activeToolName = toolEntries.find((entry) => entry.id === activeTool)?.name ?? t("当前 Agent");
   // MCP 页的条目：设置里的条目叠上 live config.toml 的启停状态。只在两者变化时重算，免得每次渲染都给 McpPage 一个新数组。
   const mcpPageEntries = useMemo(() => {
@@ -2230,7 +2230,7 @@ export function App() {
               <RouteSelector />
               {/* data-topbar-actions：页面级操作的挂载点（TopbarActions / PageHeader），Claude 页把原版启动按钮 portal 进来。 */}
               <div className="topbar-page-actions" data-topbar-actions />
-              {/* 「启动 / 重启 Codex」：只在 Codex 的页面里放在标题右侧（#2744 / #2745）；
+              {/* 「启动 / 重启 Codex」：在 Codex 页面及概览首页放在标题右侧（#2744 / #2745）；
                   其它页面靠侧栏 Codex 行常驻的播放键启动，停止也在那里。 */}
               {onCodexPage ? <CodexLaunchButton className="topbar-codex-launch fast-codex-launch" size="sm" state={codexLaunch} /> : null}
             </div>
