@@ -180,8 +180,9 @@ async fn apply_model_binding(platform: Platform, mut body: Value) -> Result<Valu
         }
     };
     if kind == "text" && super::fastaiapi_gateway_commands::use_gateway_for(platform, &model).await? {
-        // 自动换 Key 开着：Codex 走网关，只改网关主模型，不切回单 Key 直连；
+        // 自动换 Key 开着：Codex 走网关，把用户明确选中的分组提至同平台路由优先位，只改网关主模型不切回单 Key 直连；
         // 同时记下这次选的 Key 和模型，文本测试与下次进入页面都用它。
+        super::fastaiapi_gateway_commands::prefer_group(platform, group)?;
         remember_text_choice(platform, id, model.clone(), secret, models).await?;
     } else if kind == "text" {
         apply_text_model(platform, id, model, secret, models).await?;

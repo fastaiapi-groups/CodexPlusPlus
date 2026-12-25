@@ -280,6 +280,14 @@ pub async fn account(
         };
         return routes(platform).await;
     }
+    if matches!(action, "remembered_login" | "forget_login") {
+        // 读写记住的账号密码不涉及远端会话切换，不抢占 SESSION_PLATFORM 锁，
+        // 避免启动时与 `me` 串行排队造成表单加载延迟或覆盖用户输入。
+        return match platform {
+            Platform::NewApi => crate::fastaiapi::account(action, id, body).await,
+            Platform::SubApi => crate::fastaiapi_subapi::account(action, id, body).await,
+        };
+    }
     // 与平台切换串行化，认证成功后立即固定平台，包括恢复已有会话。
     let mut lock = SESSION_PLATFORM.lock().await;
     lock.check(platform)?;

@@ -4,7 +4,7 @@ import { mediaRouteUrls, withSelectedImageGuide } from './fastaiapi/mediaRoutes.
 import { createAccountFixture } from '../dev/account-fixture.ts';
 import { catalogModels, createModelDirectory, loadModelDirectory } from './fastaiapi/modelDirectory.ts';
 import { createGroupCache } from './fastaiapi/groupCache.ts';
-import { initialGroup, keyGroup, selectableGroupModels, supportsModel, type ModelGroupKey } from './fastaiapi/modelGroups.ts';
+import { filterGroupModelEntries, initialGroup, keyGroup, selectableGroupModels, sortModelsForDisplay, supportsModel, type ModelGroupKey } from './fastaiapi/modelGroups.ts';
 test('group cache coalesces requests and retains results for the login session', async () => {
   let calls = 0;
   const cached = createGroupCache(async () => { calls++; return [{id:'default',name:'default'}]; });
@@ -119,4 +119,27 @@ test('media model names and catalog metadata stay out of text tests', () => {
   const kinds = new Map([['opaque-clip', 'video' as const]]);
   assert.deepEqual(selectableGroupModels('newapi', 'text', ids, [], kinds), ['gpt-5.6-sol']);
   assert.deepEqual(selectableGroupModels('newapi', 'video', ids, [], kinds), ['muze', 'muse-zqi', 'opaque-clip']);
+});
+
+test('model picker pins current default then featured models and searches across all groups', () => {
+  const sorted = sortModelsForDisplay(
+    ['glm-5.4', 'claude-opus-5-6', 'deepseek-v4', 'gpt-6.1-sol'],
+    'text',
+    'deepseek-v4',
+  );
+  assert.deepEqual(sorted, ['deepseek-v4', 'gpt-6.1-sol', 'claude-opus-5-6', 'glm-5.4']);
+
+  const entries = [
+    {groupId: 'default', groupName: 'default', rateMultiplier: 1, model: 'gpt-6.1-sol', description: '通用旗舰'},
+    {groupId: '【claude】max满血', groupName: '【claude】max满血', rateMultiplier: 1.5, model: 'claude-opus-5-6', description: 'Claude 满血'},
+    {groupId: '【claude】max特价', groupName: '【claude】max特价', rateMultiplier: 0.25, model: 'claude-opus-5-6', description: 'Claude 特价'},
+  ];
+  assert.deepEqual(
+    filterGroupModelEntries(entries, 'opus-5-6').map(e => e.groupId),
+    ['【claude】max满血', '【claude】max特价'],
+  );
+  assert.deepEqual(
+    filterGroupModelEntries(entries, 'opus 特价').map(e => e.groupId),
+    ['【claude】max特价'],
+  );
 });

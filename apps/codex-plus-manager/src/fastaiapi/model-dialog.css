@@ -85,6 +85,103 @@
 .fast-model-group small {
   margin-top: 3px;
 }
+.fast-model-group-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  margin-top: 3px;
+}
+.fast-model-group-meta small {
+  display: inline;
+  margin-top: 0;
+  font-size: 11px;
+}
+.fast-model-group-count {
+  opacity: 0.78;
+}
+.fast-model-dialog .fast-model-group.is-dimmed {
+  opacity: 0.45;
+}
+.fast-group-description {
+  margin: -2px 0 0;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: #1d2127;
+  border: 1px solid #2b3038;
+  color: #aeb7c2;
+  font-size: 12px;
+  line-height: 1.45;
+}
+.fast-search-clear {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  border: none;
+  background: transparent;
+  color: #9ba5b0;
+  cursor: pointer;
+}
+.fast-search-clear:hover {
+  color: #edf0f3;
+  background: #2c323b;
+}
+.fast-search-scope {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.fast-search-scope button {
+  padding: 4px 10px;
+  font-size: 12px;
+  border-radius: 999px;
+  border: 1px solid #343942;
+  background: #1e2228;
+  color: #b4bdc8;
+  cursor: pointer;
+}
+.fast-search-scope button[aria-selected="true"] {
+  background: #1c352f;
+  border-color: #3f7b6d;
+  color: #9ef0db;
+}
+.fast-model-card-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.fast-model-group-badge {
+  margin-inline-start: auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: #262c34;
+  border: 1px solid #38414c;
+  color: #b8e8dc;
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.fast-model-footer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.fast-model-footer-bar .fast-model-hint {
+  margin: 0;
+  flex: 1 1 240px;
+}
+.fast-model-footer-bar .fast-model-hint strong {
+  color: #edf0f3;
+}
+.fast-model-footer-bar .fast-pay-primary {
+  flex: none;
+}
 .fast-model-group svg {
   flex: none;
 }

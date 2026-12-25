@@ -22,6 +22,14 @@ pub(crate) async fn load_with_timeout(service: String) -> Result<Option<Vec<u8>>
     read_with_timeout(std::time::Duration::from_secs(6), move || load(&service)).await
 }
 
+pub(crate) async fn save_with_timeout(service: String, bytes: Vec<u8>) -> Result<bool, String> {
+    read_with_timeout(std::time::Duration::from_secs(6), move || save(&service, &bytes)).await
+}
+
+pub(crate) async fn clear_with_timeout(service: String) -> Result<(), String> {
+    read_with_timeout(std::time::Duration::from_secs(6), move || clear(&service)).await?
+}
+
 async fn read_with_timeout<T: Send + 'static>(
     duration: std::time::Duration,
     read: impl FnOnce() -> T + Send + 'static,
@@ -54,7 +62,16 @@ mod timeout_tests {
 
 pub(crate) fn save(service: &str, bytes: &[u8]) -> bool {
     #[cfg(target_os = "macos")]
-    { security_framework::passwords::set_generic_password(service, &account(), bytes).is_ok() }
+    {
+        let acct = account();
+        if security_framework::passwords::set_generic_password(service, &acct, bytes).is_ok() {
+            return true;
+        }
+        // 旧签名或开发重签留下的钥匙串条目可能拒绝原地修改（errSecAuthFailed / Duplicate）；
+        // 先删旧条目再重新写入，避免记住账号密码或会话更新静默失败。
+        let _ = security_framework::passwords::delete_generic_password(service, &acct);
+        security_framework::passwords::set_generic_password(service, &acct, bytes).is_ok()
+    }
     #[cfg(windows)]
     { windows_store::save(service, &account(), bytes) }
     #[cfg(not(any(target_os = "macos", windows)))]

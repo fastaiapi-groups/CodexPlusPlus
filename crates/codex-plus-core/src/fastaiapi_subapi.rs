@@ -421,15 +421,17 @@ async fn finish_login(s: &mut State, raw: Value, registration: bool) -> Result<V
     let pending = s.session.pending.take().unwrap_or(json!({}));
     let persistent = persist(s);
     let remembered = if pending["remember_password"] == true {
-        crate::fastaiapi_secret_store::save(
-            &PLATFORM.service("remembered-login"),
+        crate::fastaiapi_secret_store::save_with_timeout(
+            PLATFORM.service("remembered-login"),
             json!({"email":pending["email"],"password":pending["password"]})
                 .to_string()
-                .as_bytes(),
+                .into_bytes(),
         )
+        .await
+        .unwrap_or(false)
     } else {
-        crate::fastaiapi_secret_store::clear(LEGACY_REMEMBERED_LOGIN)?;
-        crate::fastaiapi_secret_store::clear(&PLATFORM.service("remembered-login"))?;
+        let _ = crate::fastaiapi_secret_store::clear_with_timeout(LEGACY_REMEMBERED_LOGIN.into()).await;
+        let _ = crate::fastaiapi_secret_store::clear_with_timeout(PLATFORM.service("remembered-login")).await;
         false
     };
     let mut warning = None;
@@ -503,6 +505,27 @@ pub async fn account(action: &str, id: &str, body: Value) -> Result<Value, Strin
             "captcha_required":raw["turnstile_enabled"]==true || raw["captcha_enabled"]==true || raw["tencent_captcha_enabled"]==true || raw["aliyun_captcha_enabled"]==true}),
         );
     }
+    if action == "remembered_login" {
+        let current = crate::fastaiapi_secret_store::load_with_timeout(
+            PLATFORM.service("remembered-login"),
+        )
+        .await?;
+        let remembered = match current {
+            Some(value) => Some(value),
+            None => {
+                crate::fastaiapi_secret_store::load_with_timeout(LEGACY_REMEMBERED_LOGIN.into())
+                    .await?
+            }
+        };
+        return Ok(remembered
+            .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+            .unwrap_or(json!({})));
+    }
+    if action == "forget_login" {
+        crate::fastaiapi_secret_store::clear_with_timeout(LEGACY_REMEMBERED_LOGIN.into()).await?;
+        crate::fastaiapi_secret_store::clear_with_timeout(PLATFORM.service("remembered-login")).await?;
+        return Ok(json!({}));
+    }
     let mut s = state().lock().await;
     if action == "select_route" {
         let route = body["route"]
@@ -518,28 +541,6 @@ pub async fn account(action: &str, id: &str, body: Value) -> Result<Value, Strin
         return Ok(json!({}));
     }
     match action {
-        "remembered_login" => {
-            drop(s);
-            let current = crate::fastaiapi_secret_store::load_with_timeout(
-                PLATFORM.service("remembered-login"),
-            )
-            .await?;
-            let remembered = match current {
-                Some(value) => Some(value),
-                None => {
-                    crate::fastaiapi_secret_store::load_with_timeout(LEGACY_REMEMBERED_LOGIN.into())
-                        .await?
-                }
-            };
-            return Ok(remembered
-                .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
-                .unwrap_or(json!({})));
-        }
-        "forget_login" => {
-            crate::fastaiapi_secret_store::clear(LEGACY_REMEMBERED_LOGIN)?;
-            crate::fastaiapi_secret_store::clear(&PLATFORM.service("remembered-login"))?;
-            return Ok(json!({}));
-        }
         "verify" => {
             let (status, raw) = send(
                 &s.origin,

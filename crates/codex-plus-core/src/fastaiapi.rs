@@ -768,6 +768,20 @@ pub async fn account(action: &str, id: &str, mut body: Value) -> Result<Value, S
             "email_verify_enabled": raw["email_verification"], "invitation_code_enabled": true, "turnstile_check": raw["turnstile_check"]}),
         );
     }
+    if action == "remembered_login" {
+        let credential_service = service(0, "remembered-login");
+        return Ok(
+            crate::fastaiapi_secret_store::load_with_timeout(credential_service)
+                .await?
+                .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
+                .unwrap_or(json!({})),
+        );
+    }
+    if action == "forget_login" {
+        let credential_service = service(0, "remembered-login");
+        crate::fastaiapi_secret_store::clear_with_timeout(credential_service).await?;
+        return Ok(json!({}));
+    }
     let mut s = state().lock().await;
     if action == "routes" {
         return Ok(
@@ -794,19 +808,6 @@ pub async fn account(action: &str, id: &str, mut body: Value) -> Result<Value, S
         return Ok(json!({}));
     }
     let credential_service = service(s.route, "remembered-login");
-    if action == "remembered_login" {
-        drop(s);
-        return Ok(
-            crate::fastaiapi_secret_store::load_with_timeout(credential_service)
-                .await?
-                .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
-                .unwrap_or(json!({})),
-        );
-    }
-    if action == "forget_login" {
-        crate::fastaiapi_secret_store::clear(&credential_service)?;
-        return Ok(json!({}));
-    }
     if action == "logout" {
         // 同时撤销远端会话；网络不可达时仍清除本机凭据。
         let _ = request(&mut s, "GET", "/api/user/logout", Value::Null).await;
@@ -892,14 +893,24 @@ pub async fn account(action: &str, id: &str, mut body: Value) -> Result<Value, S
         if s.session.cookie.is_empty() && s.session.bearer.is_empty() {
             return Err("平台未返回登录会话".into());
         }
-        let persistent = crate::fastaiapi_secret_store::save(
-            &service(s.route, "session"),
-            &serde_json::to_vec(&s.session).unwrap_or_default(),
-        );
+        let persistent = crate::fastaiapi_secret_store::save_with_timeout(
+            service(s.route, "session"),
+            serde_json::to_vec(&s.session).unwrap_or_default(),
+        )
+        .await
+        .unwrap_or(false);
         let remembered = if remember {
-            crate::fastaiapi_secret_store::save(&credential_service, json!({"email": if action == "register" { &username } else { &login }, "password": password}).to_string().as_bytes())
+            crate::fastaiapi_secret_store::save_with_timeout(
+                credential_service.clone(),
+                json!({"email": if action == "register" { &username } else { &login }, "password": password})
+                    .to_string()
+                    .into_bytes(),
+            )
+            .await
+            .unwrap_or(false)
         } else {
-            crate::fastaiapi_secret_store::clear(&credential_service)?;
+            // 未勾选时尽力清理旧记录；钥匙串权限异常不应阻断已完成的登录。
+            let _ = crate::fastaiapi_secret_store::clear_with_timeout(credential_service.clone()).await;
             false
         };
         let current_user = data(request(&mut s, "GET", "/api/user/self", Value::Null).await?);

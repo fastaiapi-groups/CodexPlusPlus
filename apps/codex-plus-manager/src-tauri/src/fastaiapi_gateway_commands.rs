@@ -166,6 +166,37 @@ fn status(platform: Platform) -> Result<Value, String> {
         "eligible":wanted(platform) && (on || takeover_allowed(platform, &gateway, &settings, !preference_path(platform).exists()))}))
 }
 
+/// 将用户显式选中的分组提升到本平台同步上游的最前面：
+/// 当多个分组提供同名模型（如 `【claude】max满血` 与 `【claude】max特价` 同含 `claude-opus-5-6`）时，
+/// 网关按池内顺序路由，优先命中用户刚选定的分组 Key。
+fn preferred_group_order(gateway: &GatewaySettings, platform: Platform, group: &str) -> Option<Vec<String>> {
+    let target_source = format!("{}{group}", source_prefix(platform));
+    let target_id = gateway
+        .providers
+        .iter()
+        .find(|provider| provider.enabled && provider.source == target_source)?
+        .relay
+        .id
+        .clone();
+    let mut order = Vec::with_capacity(gateway.providers.len());
+    order.push(target_id.clone());
+    for provider in &gateway.providers {
+        if provider.relay.id != target_id {
+            order.push(provider.relay.id.clone());
+        }
+    }
+    Some(order)
+}
+
+pub(crate) fn prefer_group(platform: Platform, group: &str) -> Result<(), String> {
+    let store = GatewayStore::default();
+    let gateway = store.load().map_err(text)?;
+    if let Some(order) = preferred_group_order(&gateway, platform, group) {
+        apply::reorder_providers(&store, &order).map_err(text)?;
+    }
+    Ok(())
+}
+
 /// 自动换 Key 开着时切换默认文字模型：只改网关绑定的主模型，Codex 仍走网关。
 pub(crate) fn set_default_model(model: &str) -> Result<(), String> {
     let ctx = context();
@@ -698,5 +729,28 @@ mod tests {
             ..gateway_settings
         };
         assert!(!should_apply_default_login_identity(&already_unlocked, &gateway));
+    }
+
+    #[test]
+    fn preferred_group_order_promotes_selected_group_ahead_of_siblings() {
+        let provider = |source: &str, id: &str| {
+            let relay = codex_plus_core::settings::RelayProfile {
+                id: id.into(),
+                ..Default::default()
+            };
+            json!({"source": source, "relay": relay})
+        };
+        let gateway: GatewaySettings = serde_json::from_value(json!({"providers": [
+            provider("fastaiapi:newapi:default", "p-default"),
+            provider("fastaiapi:newapi:【claude】max特价", "p-cheap"),
+            provider("fastaiapi:newapi:【claude】max满血", "p-full"),
+            provider("codex:other", "p-other"),
+        ]}))
+        .unwrap();
+        assert_eq!(
+            preferred_group_order(&gateway, Platform::NewApi, "【claude】max满血"),
+            Some(vec!["p-full".into(), "p-default".into(), "p-cheap".into(), "p-other".into()])
+        );
+        assert_eq!(preferred_group_order(&gateway, Platform::NewApi, "missing"), None);
     }
 }
